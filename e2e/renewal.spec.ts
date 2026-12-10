@@ -51,9 +51,16 @@ async function serveWalletCoins(page: Page, coins: Omit<WireVtxo, 'script'>[]): 
   await page.route('**/v1/indexer/vtxos?**', async (route: Route) => {
     const params = new URL(route.request().url()).searchParams;
     const scripts = params.getAll('scripts');
+    const outpoints = params.getAll('outpoints');
     walletScript ??= scripts[0] ?? null;
-    if (!walletScript || !scripts.includes(walletScript)) return route.continue();
-    const vtxos = coins.filter((c) => matchesFilter(c, params)).map((c) => ({ ...c, script: walletScript! }));
+    if (!walletScript) return route.continue();
+    // The wallet also looks its coins up by outpoint; the real server has never
+    // seen the fixture coins and would answer that they don't exist.
+    const isFixtureOutpoint = (c: Omit<WireVtxo, 'script'>) => outpoints.includes(`${c.outpoint.txid}:${c.outpoint.vout}`);
+    const askedForWallet = scripts.includes(walletScript) || coins.some(isFixtureOutpoint);
+    if (!askedForWallet) return route.continue();
+    const asked = outpoints.length > 0 ? coins.filter(isFixtureOutpoint) : coins;
+    const vtxos = asked.filter((c) => matchesFilter(c, params)).map((c) => ({ ...c, script: walletScript! }));
     await route.fulfill({ json: { vtxos, page: { current: 0, next: 0, total: 0 } } });
   });
 }
@@ -61,6 +68,9 @@ async function serveWalletCoins(page: Page, coins: Omit<WireVtxo, 'script'>[]): 
 test.describe('VTXO renewal', () => {
   test('a swept coin is renewed automatically; the button only shows once that is stuck', async ({ page }) => {
     await page.clock.install();
+    // Keeps the automatic renewal stuck, and the fixture coin away from the real
+    // server's batch API.
+    await page.route('**/v1/batch/**', (route) => route.abort());
     await serveWalletCoins(page, [
       coin({ outpoint: { txid: txid('a'), vout: 0 }, amount: '135783', isSwept: true, expiresAt: String(nowS() - DAY_S) }),
     ]);
