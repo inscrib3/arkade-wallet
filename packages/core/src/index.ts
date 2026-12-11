@@ -31,6 +31,15 @@ export {
   getMempoolTxUrl,
 } from './network-settings.js';
 export type { NetworkSettings, NetworkPreset, NetworkInfo } from './network-settings.js';
+export {
+  AUTO_LOCK_DURATIONS,
+  DEFAULT_AUTO_LOCK_DURATION,
+  isAutoLockDuration,
+  autoLockMinutes,
+  loadAutoLockDuration,
+  saveAutoLockDuration,
+} from './auto-lock-settings.js';
+export type { AutoLockDuration } from './auto-lock-settings.js';
 export { fetchConnectionInfo, buildConnectionInfo } from './connection-info.js';
 export type { ConnectionInfo } from './connection-info.js';
 export { classifyPaymentTarget, createUnifiedReceiveUri } from './payment-target.js';

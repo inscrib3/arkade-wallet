@@ -1,7 +1,6 @@
 // Alarms survive MV3 service-worker suspension; setTimeout would not.
 
 export const AUTO_LOCK_ALARM_NAME = 'arkade-auto-lock';
-const AUTO_LOCK_MINUTES = 60;
 
 // Chrome stops a worker after ~30s without events, and the unlocked wallet
 // lives only in its memory. Any extension API call resets that idle timer.
@@ -18,10 +17,13 @@ interface AutoLockDependencies {
 }
 
 export function createAutoLockController(dependencies: AutoLockDependencies): {
-  schedule: () => void;
+  // Null minutes: never lock on inactivity, only keep the worker alive.
+  schedule: (minutes: number | null) => void;
   cancel: () => void;
 } {
   let keepAliveTimer: TimerHandle | null = null;
+  // Set while unlocked with no auto-lock alarm ('forever').
+  let keepAliveIndefinitely = false;
 
   function stopKeepAlive(): void {
     if (!keepAliveTimer) return;
@@ -31,22 +33,26 @@ export function createAutoLockController(dependencies: AutoLockDependencies): {
 
   // A pending auto-lock alarm means the wallet is unlocked. Checking for it is
   // itself the API call that keeps the worker alive, and once it has fired or
-  // been cleared the worker is allowed to stop again.
+  // been cleared the worker is allowed to stop again - unless the wallet is
+  // set to stay unlocked indefinitely, which only cancel() ends.
   function keepWorkerAliveUntilAutoLock(): void {
     if (keepAliveTimer) return;
     keepAliveTimer = dependencies.setInterval(() => {
       void dependencies.getAlarm(AUTO_LOCK_ALARM_NAME).then((autoLockPending) => {
-        if (!autoLockPending) stopKeepAlive();
+        if (!autoLockPending && !keepAliveIndefinitely) stopKeepAlive();
       });
     }, KEEP_ALIVE_INTERVAL_MS);
   }
 
   return {
-    schedule: () => {
-      dependencies.createAlarm(AUTO_LOCK_ALARM_NAME, AUTO_LOCK_MINUTES);
+    schedule: (minutes) => {
+      keepAliveIndefinitely = minutes === null;
+      if (minutes === null) dependencies.clearAlarm(AUTO_LOCK_ALARM_NAME);
+      else dependencies.createAlarm(AUTO_LOCK_ALARM_NAME, minutes);
       keepWorkerAliveUntilAutoLock();
     },
     cancel: () => {
+      keepAliveIndefinitely = false;
       stopKeepAlive();
       dependencies.clearAlarm(AUTO_LOCK_ALARM_NAME);
     },
@@ -61,8 +67,8 @@ const autoLock = createAutoLockController({
   clearInterval: (handle) => globalThis.clearInterval(handle),
 });
 
-export function scheduleAutoLock(): void {
-  autoLock.schedule();
+export function scheduleAutoLock(minutes: number | null): void {
+  autoLock.schedule(minutes);
 }
 
 export function cancelAutoLock(): void {

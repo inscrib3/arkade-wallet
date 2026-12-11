@@ -10,8 +10,10 @@ let local: Map<string, unknown>;
 let session: Map<string, unknown>;
 let windowsOpened: string[];
 let alarmsCreated: number;
+let alarmDelays: number[];
 let events: string[];
 let windowRemovedListeners: Set<(windowId: number) => void>;
+let browserWindowsLeft: number;
 let store: KeyValueStore;
 
 function area(map: () => Map<string, unknown>) {
@@ -31,13 +33,14 @@ function area(map: () => Map<string, unknown>) {
     getManifest: () => ({ version: '1.0.0' }),
   },
   storage: { local: area(() => local), session: area(() => session) },
-  alarms: { create: () => alarmsCreated++, clear: async () => true, get: async () => undefined, onAlarm: { addListener() {} } },
+  alarms: { create: (_name: string, { delayInMinutes }: { delayInMinutes: number }) => (alarmsCreated++, alarmDelays.push(delayInMinutes)), clear: async () => true, get: async () => undefined, onAlarm: { addListener() {} } },
   tabs: { query: async () => [], sendMessage: async () => undefined },
   windows: {
     create: async ({ url }: { url: string }) => {
       windowsOpened.push(url);
       return { id: windowsOpened.length };
     },
+    getAll: async () => Array.from({ length: browserWindowsLeft }, (_, i) => ({ id: i + 1 })),
     onRemoved: {
       addListener: (fn: (windowId: number) => void) => windowRemovedListeners.add(fn),
       removeListener: (fn: (windowId: number) => void) => windowRemovedListeners.delete(fn),
@@ -126,8 +129,10 @@ beforeEach(() => {
   session = new Map();
   windowsOpened = [];
   alarmsCreated = 0;
+  alarmDelays = [];
   events = [];
   windowRemovedListeners = new Set();
+  browserWindowsLeft = 1;
   reconnectFails = false;
   calls.length = 0;
   activeAccount = { seedId: 0, index: 0 };
@@ -190,6 +195,62 @@ describe('BackgroundRouter unconnected origin', () => {
     expect(alarmsCreated).toBe(0);
     await send('wallet_isUnlocked', undefined, internal);
     expect(alarmsCreated).toBe(1);
+  });
+});
+
+describe('BackgroundRouter auto-lock duration', () => {
+  test('defaults to one hour', async () => {
+    expect((await send('wallet_getAutoLockDuration', undefined, internal)).result).toBe('1h');
+    expect(alarmDelays).toEqual([60]);
+  });
+
+  test('a new duration is saved and re-arms the alarm right away', async () => {
+    expect((await send('wallet_setAutoLockDuration', { duration: '5m' }, internal)).result).toBe(true);
+    expect(alarmDelays.at(-1)).toBe(5);
+    expect((await send('wallet_getAutoLockDuration', undefined, internal)).result).toBe('5m');
+    await send('wallet_isUnlocked', undefined, internal);
+    expect(alarmDelays.at(-1)).toBe(5);
+  });
+
+  test('forever arms no alarm', async () => {
+    await send('wallet_setAutoLockDuration', { duration: 'forever' }, internal);
+    const before = alarmsCreated;
+    await send('wallet_isUnlocked', undefined, internal);
+    expect(alarmsCreated).toBe(before);
+  });
+
+  test('rejects unknown durations and web pages', async () => {
+    expect((await send('wallet_setAutoLockDuration', { duration: '7d' }, internal)).error).toMatch(/Invalid/);
+    connect(DAPP);
+    expect((await send('wallet_setAutoLockDuration', { duration: 'forever' }, page)).error).toMatch(/not available to web pages/);
+    expect((await send('wallet_getAutoLockDuration', undefined, internal)).result).toBe('1h');
+  });
+});
+
+describe('BackgroundRouter last window closed', () => {
+  async function closeAWindow(): Promise<void> {
+    closeWindow(99);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  test('locks the wallet when the last browser window closes', async () => {
+    browserWindowsLeft = 0;
+    await closeAWindow();
+    expect(calls).toContain('lock');
+    expect(events).toContain('lock');
+  });
+
+  test('stays unlocked while another window is open', async () => {
+    browserWindowsLeft = 1;
+    await closeAWindow();
+    expect(calls).not.toContain('lock');
+  });
+
+  test('does nothing when already locked', async () => {
+    unlocked = false;
+    browserWindowsLeft = 0;
+    await closeAWindow();
+    expect(calls).not.toContain('lock');
   });
 });
 

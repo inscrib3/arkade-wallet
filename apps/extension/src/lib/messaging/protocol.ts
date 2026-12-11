@@ -72,6 +72,8 @@ export const INTERNAL_METHODS = [
   'wallet_getConnectionInfo',
   'wallet_signMessage',
   'wallet_setNetworkSettings',
+  'wallet_getAutoLockDuration',
+  'wallet_setAutoLockDuration',
   'wallet_listAccounts',
   'wallet_getActiveAccount',
   'wallet_addAccount',
