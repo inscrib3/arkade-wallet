@@ -2,9 +2,6 @@ import {
   WalletManager,
   loadNetworkSettings,
   saveNetworkSettings,
-  loadAutoLockDuration,
-  saveAutoLockDuration,
-  DEFAULT_AUTO_LOCK_DURATION,
   describeNetwork,
   fetchConnectionInfo,
   type WalletClient,
@@ -75,8 +72,6 @@ export function createPwaWalletClient(): WalletClient {
     resetLocalCache: (password) => manager.resetLocalCache(password),
     async resetWallet(password) {
       await manager.resetWallet(password);
-      // The store was wiped, so auto-lock is back to its default.
-      emit('autoLockChanged', DEFAULT_AUTO_LOCK_DURATION);
       emit('reset');
     },
 
@@ -99,12 +94,6 @@ export function createPwaWalletClient(): WalletClient {
         }
       }
       emit('networkChanged', network);
-    },
-
-    getAutoLockDuration: () => loadAutoLockDuration(store),
-    async setAutoLockDuration(duration) {
-      await saveAutoLockDuration(store, duration);
-      emit('autoLockChanged', duration);
     },
 
     listAccounts: () => manager.listAccounts(),

@@ -47,8 +47,6 @@ export function createExtensionWalletClient(): WalletClient {
     getNetworkSettings: () => sendToBackground('wallet_getNetworkSettings'),
     getConnectionInfo: () => sendToBackground('wallet_getConnectionInfo'),
     setNetworkSettings: (settings) => sendToBackground('wallet_setNetworkSettings', settings),
-    getAutoLockDuration: () => sendToBackground('wallet_getAutoLockDuration'),
-    setAutoLockDuration: (duration) => sendToBackground('wallet_setAutoLockDuration', { duration }),
 
     listAccounts: () => sendToBackground('wallet_listAccounts'),
     getActiveAccount: () => sendToBackground('wallet_getActiveAccount'),

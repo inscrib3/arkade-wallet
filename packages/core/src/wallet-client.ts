@@ -11,7 +11,6 @@ import type {
 } from './wallet-manager.js';
 import type { NetworkSettings } from './network-settings.js';
 import type { ConnectionInfo } from './connection-info.js';
-import type { AutoLockDuration } from './auto-lock-settings.js';
 import type { AccountInfo, ActiveAccount } from './accounts.js';
 import type { ExitQuote } from '@arkade-os/sdk';
 
@@ -45,8 +44,6 @@ export type WalletClientEvent =
   | 'networkChanged'
   | 'accountChanged'
   | 'reset'
-  // payload: AutoLockDuration
-  | 'autoLockChanged'
   // payload: IncomingFundsSummary
   | 'fundsReceived';
 
@@ -110,10 +107,6 @@ export interface WalletClient {
   getNetworkSettings(): Promise<NetworkSettings>;
   setNetworkSettings(settings: NetworkSettings): Promise<void>;
   getConnectionInfo?(): Promise<ConnectionInfo>;
-
-  // Inactivity before the wallet locks itself; applies immediately.
-  getAutoLockDuration(): Promise<AutoLockDuration>;
-  setAutoLockDuration(duration: AutoLockDuration): Promise<void>;
 
   // add/switch/import need no password: it is cached while unlocked.
   listAccounts(): Promise<AccountInfo[]>;

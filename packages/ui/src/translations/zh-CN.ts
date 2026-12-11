@@ -177,24 +177,6 @@ export const chineseTranslations: Record<string, string> = {
     '系统选项会读取浏览器或设备的首选语言。',
   'Apply language': '应用语言',
 
-  'Auto-lock': '自动锁定',
-  'How long the wallet stays unlocked': '钱包保持解锁的时长',
-  'Lock the wallet after this long without activity. You then need your password again.':
-    '无操作达到此时长后锁定钱包，之后需要再次输入密码。',
-  'Keep unlocked for': '保持解锁',
-  '1 minute': '1 分钟',
-  '5 minutes': '5 分钟',
-  '30 minutes': '30 分钟',
-  '1 hour': '1 小时',
-  '6 hours': '6 小时',
-  '24 hours': '24 小时',
-  'Until browser closes': '直到关闭浏览器',
-  'Saved.': '已保存。',
-  'Anyone with access to this device can spend your funds until the browser closes. Reloading the extension or tab also locks it.':
-    '在关闭浏览器之前，任何能使用此设备的人都可以花费你的资金。重新加载扩展或标签页也会锁定钱包。',
-  'In the web app this also applies while the tab is in the background.':
-    '在网页版中，标签页处于后台时也按此时长计算。',
-
   'Every remote party this wallet talks to. Read-only - change servers under Network.':
     '此钱包连接的所有远程服务。此处只读——请在“网络”中更改服务器。',
   'Arkade Operator': 'Arkade Operator',

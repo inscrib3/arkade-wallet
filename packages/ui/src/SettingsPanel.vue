@@ -10,7 +10,6 @@ import SeedSettings from './settings/SeedSettings.vue';
 import SitesSettings from './settings/SitesSettings.vue';
 import AdvancedSettings from './settings/AdvancedSettings.vue';
 import LanguageSettings from './settings/LanguageSettings.vue';
-import AutoLockSettings from './settings/AutoLockSettings.vue';
 
 const emit = defineEmits<{ cacheReset: [] }>();
 
@@ -22,7 +21,6 @@ type SettingsView =
   | 'network'
   | 'accounts'
   | 'seed'
-  | 'autoLock'
   | 'sites'
   | 'language'
   | 'recovery'
@@ -42,7 +40,6 @@ const MENU: MenuItem[] = [
   { id: 'network', title: 'Network', subtitle: 'Switch network, or point at your own server', icon: 'globe' },
   { id: 'accounts', title: 'Accounts', subtitle: 'Add, rename, switch or import accounts', icon: 'users' },
   { id: 'seed', title: 'Seed phrase', subtitle: 'Reveal and back up your recovery words', icon: 'key' },
-  { id: 'autoLock', title: 'Auto-lock', subtitle: 'How long the wallet stays unlocked', icon: 'clock' },
   { id: 'sites', title: 'Connected sites', subtitle: 'Review and revoke sites you approved', icon: 'link' },
   { id: 'language', title: 'Language', subtitle: 'Use your browser language or choose manually', icon: 'globe' },
   { id: 'recovery', title: 'Recovery', subtitle: 'Unilateral exit - move funds onchain alone', icon: 'shield' },
@@ -93,7 +90,6 @@ const currentTitle = computed(() => MENU.find((m) => m.id === view.value)?.title
       <NetworkSettings v-else-if="view === 'network'" />
       <AccountsSettings v-else-if="view === 'accounts'" />
       <SeedSettings v-else-if="view === 'seed'" />
-      <AutoLockSettings v-else-if="view === 'autoLock'" />
       <SitesSettings v-else-if="view === 'sites'" />
       <LanguageSettings v-else-if="view === 'language'" />
       <AdvancedSettings v-else-if="view === 'advanced'" @reset="emit('cacheReset')" />
