@@ -712,6 +712,24 @@ describe('WalletManager accounts', () => {
     });
   });
 
+  // Regression: legacy accounts without seedId could not be renamed or switched
+  // (every lookup compares against seedId 0).
+  test('legacy accounts without seedId are listed, renamed and switchable as seed 0', async () => {
+    const store = inMemoryStore();
+    await store.set('arkade:accounts:list', [{ index: 0, label: 'Old Main' }]);
+    const manager = new WalletManager(store);
+    expect(await manager.listAccounts()).toEqual([{ seedId: 0, index: 0, label: 'Old Main' }]);
+    await manager.renameAccount(0, 0, 'Main');
+    expect(await manager.listAccounts()).toEqual([{ seedId: 0, index: 0, label: 'Main' }]);
+
+    await saveEncryptedMnemonic(store, await encryptMnemonic(TEST_MNEMONIC, 'shared-password'), 0);
+    await store.set('arkade:accounts:list', [{ index: 0, label: 'Old Main' }]);
+    await saveNetworkSettings(store, { arkServerUrl: 'https://ark.invalid/', esploraUrl: 'https://esplora.invalid/' });
+    withPassword(manager, 'shared-password');
+    await expect(manager.switchAccount(0, 0)).rejects.toThrow(/SERVER_UNREACHABLE/);
+    expect(await manager.getActiveAccount()).toEqual({ seedId: 0, index: 0 });
+  });
+
   // restore() shares create(): a new seed must not inherit old accounts.
   test('create() resets the accounts list and active account back to defaults', async () => {
     const store = inMemoryStore();

@@ -25,9 +25,19 @@ export interface ActiveAccount {
 const DEFAULT_ACCOUNTS: AccountInfo[] = [{ seedId: 0, index: 0, label: 'Account 1' }];
 const DEFAULT_ACTIVE: ActiveAccount = { seedId: 0, index: 0 };
 
+// Accounts stored before multi-seed support have no seedId: they belong to the
+// original seed (0). Normalize on read so every seedId/index lookup matches.
+function normalizeAccount(account: AccountInfo): AccountInfo {
+  return Number.isFinite(account.seedId) ? account : { ...account, seedId: 0 };
+}
+
+function normalizeActiveAccount(active: ActiveAccount): ActiveAccount {
+  return Number.isFinite(active.seedId) ? active : { ...active, seedId: 0 };
+}
+
 export async function loadAccounts(store: KeyValueStore): Promise<AccountInfo[]> {
   const stored = await store.get<AccountInfo[]>(ACCOUNTS_LIST_KEY);
-  return stored && stored.length > 0 ? stored : DEFAULT_ACCOUNTS;
+  return stored && stored.length > 0 ? stored.map(normalizeAccount) : DEFAULT_ACCOUNTS;
 }
 
 export async function saveAccounts(store: KeyValueStore, accounts: AccountInfo[]): Promise<void> {
@@ -35,7 +45,8 @@ export async function saveAccounts(store: KeyValueStore, accounts: AccountInfo[]
 }
 
 export async function loadActiveAccount(store: KeyValueStore): Promise<ActiveAccount> {
-  return (await store.get<ActiveAccount>(ACTIVE_ACCOUNT_KEY)) ?? DEFAULT_ACTIVE;
+  const stored = await store.get<ActiveAccount>(ACTIVE_ACCOUNT_KEY);
+  return stored ? normalizeActiveAccount(stored) : DEFAULT_ACTIVE;
 }
 
 export async function saveActiveAccount(store: KeyValueStore, active: ActiveAccount): Promise<void> {
