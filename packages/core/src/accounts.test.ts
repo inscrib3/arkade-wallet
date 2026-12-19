@@ -18,6 +18,20 @@ describe('loadAccounts', () => {
     await saveAccounts(store, saved);
     expect(await loadAccounts(store)).toEqual(saved);
   });
+
+  // Regression: accounts stored before multi-seed support have no seedId, so
+  // lookups with seedId 0 (rename, switch, remove, active highlight) all failed.
+  test('treats accounts saved before seedId existed as seed 0', async () => {
+    const store = inMemoryStore();
+    await store.set('arkade:accounts:list', [
+      { index: 0, label: 'Main', derivationMode: 'address-index' },
+      { index: 1, label: 'Second' },
+    ]);
+    expect(await loadAccounts(store)).toEqual([
+      { seedId: 0, index: 0, label: 'Main', derivationMode: 'address-index' },
+      { seedId: 0, index: 1, label: 'Second' },
+    ]);
+  });
 });
 
 describe('loadActiveAccount', () => {
@@ -29,6 +43,12 @@ describe('loadActiveAccount', () => {
     const store = inMemoryStore();
     await saveActiveAccount(store, { seedId: 1, index: 2 });
     expect(await loadActiveAccount(store)).toEqual({ seedId: 1, index: 2 });
+  });
+
+  test('treats a pre-seedId active pointer as seed 0', async () => {
+    const store = inMemoryStore();
+    await store.set('arkade:accounts:active', { index: 1 });
+    expect(await loadActiveAccount(store)).toEqual({ seedId: 0, index: 1 });
   });
 });
 
