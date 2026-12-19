@@ -1,11 +1,12 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
+import { serveFakeServers } from './fake-servers.js';
 import { createWallet } from './fixtures.js';
 
 // Started by playwright.config.ts's webServer.
 const PWA_URL = 'http://localhost:4174';
 
 // A fresh wallet has no coins, so the indexer's answer for the wallet's own
-// script is replaced with fixture coins. Everything else hits the real server.
+// script is replaced with fixture coins.
 type WireVtxo = {
   outpoint: { txid: string; vout: number };
   amount: string;
@@ -53,12 +54,11 @@ async function serveWalletCoins(page: Page, coins: Omit<WireVtxo, 'script'>[]): 
     const scripts = params.getAll('scripts');
     const outpoints = params.getAll('outpoints');
     walletScript ??= scripts[0] ?? null;
-    if (!walletScript) return route.continue();
-    // The wallet also looks its coins up by outpoint; the real server has never
-    // seen the fixture coins and would answer that they don't exist.
+    if (!walletScript) return route.fallback();
+    // The wallet also looks its coins up by outpoint.
     const isFixtureOutpoint = (c: Omit<WireVtxo, 'script'>) => outpoints.includes(`${c.outpoint.txid}:${c.outpoint.vout}`);
     const askedForWallet = scripts.includes(walletScript) || coins.some(isFixtureOutpoint);
-    if (!askedForWallet) return route.continue();
+    if (!askedForWallet) return route.fallback();
     const asked = outpoints.length > 0 ? coins.filter(isFixtureOutpoint) : coins;
     const vtxos = asked.filter((c) => matchesFilter(c, params)).map((c) => ({ ...c, script: walletScript! }));
     await route.fulfill({ json: { vtxos, page: { current: 0, next: 0, total: 0 } } });
@@ -66,10 +66,19 @@ async function serveWalletCoins(page: Page, coins: Omit<WireVtxo, 'script'>[]): 
 }
 
 test.describe('VTXO renewal', () => {
+  let unansweredRequests: string[];
+
+  test.beforeEach(async ({ page }) => {
+    unansweredRequests = await serveFakeServers(page);
+  });
+
+  test.afterEach(() => {
+    expect(unansweredRequests).toEqual([]);
+  });
+
   test('a swept coin is renewed automatically; the button only shows once that is stuck', async ({ page }) => {
     await page.clock.install();
-    // Keeps the automatic renewal stuck, and the fixture coin away from the real
-    // server's batch API.
+    // Keeps the automatic renewal stuck.
     await page.route('**/v1/batch/**', (route) => route.abort());
     await serveWalletCoins(page, [
       coin({ outpoint: { txid: txid('a'), vout: 0 }, amount: '135783', isSwept: true, expiresAt: String(nowS() - DAY_S) }),
@@ -84,7 +93,11 @@ test.describe('VTXO renewal', () => {
     // The fixture coin can't really be renewed, so it stays swept: after the
     // grace period the wallet offers the manual button.
     await page.clock.fastForward('05:01');
-    await expect(page.getByRole('button', { name: 'Renew now' })).toBeVisible({ timeout: 25_000 });
+    // A recheck during a renewal attempt doesn't see the coin; a later one does.
+    await expect(async () => {
+      await page.clock.fastForward('00:21');
+      await expect(page.getByRole('button', { name: 'Renew now' })).toBeVisible({ timeout: 1_000 });
+    }).toPass({ timeout: 20_000 });
     await expect(page.getByText("Automatic renewal hasn't finished yet. You can start it yourself.")).toBeVisible();
   });
 
