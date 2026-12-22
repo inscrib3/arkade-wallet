@@ -1,5 +1,4 @@
 import { hex } from '@scure/base';
-import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { contractSigner, VHTLC, type IWallet, type RestArkProvider, type RestIndexerProvider } from '@arkade-os/sdk';
 import {
   RfqSwapManager,
@@ -7,17 +6,12 @@ import {
   preimageForSwapRecord,
   pushClaim,
   readLockupFate,
-  requestLightningReceive,
-  requestLightningSend,
   rfqClaimSecretOf,
-  rfqSecretsProfile,
   type LightningReceiveSwap,
-  type LightningSendSwap,
   type LockupVtxo,
   type RfqSwap,
-  type RfqSwapOrigin,
 } from '@arkade-os/swap/protocol';
-import { nostrRfqTransport } from '@arkade-os/swap/nostr';
+import { btcOn, createSwapClient, type AssetSwapRepository, type Outcome, type Quote, type Swap, type SwapClient } from '@arkade-os/swap';
 import { Client as SatoraClient, type SwapActions } from '@satora/swap';
 import type { KeyValueStore } from './key-value-store.js';
 import { decodeInvoice } from './bolt11.js';
@@ -28,6 +22,8 @@ import { KeyValueSatoraSwapStorage } from './satora-swap-storage.js';
 import type { NetworkInfo } from './network-settings.js';
 import { assertValidAmount, assertValidAddress } from './validation.js';
 import { verifySatoraSendQuote, assertLightningFee } from './satora-verify.js';
+import { createSwapRepository } from './storage.js';
+import { ARK_LABS_SOLVER_CARD } from './ark-labs-solver-card.js';
 
 // Txids that came from a Lightning swap: a completed swap settles as an
 // ordinary Ark tx, so history needs this set to label it 'lightning'.
@@ -36,12 +32,12 @@ function txidsStorageKey(network: string, scope: string): string {
   return scope ? `${base}:${scope}` : base;
 }
 
-// The only known solver for Arkade's RFQ Lightning corridor. There is no
-// discovery mechanism, and docs.arkadeos.com labels it developer-preview.
-const DEV_PREVIEW_SOLVER = {
-  relays: ['wss://nostr.arkade.sh'],
-  solverPubkey: '66422c952f8dcb96e4d0c3f049cd1e265b8461b916d9913c65c2494b64b4e3ce',
-};
+// Lightning is mainnet-only in this wallet (see init).
+const ARKADE_BTC = btcOn('arkade', 'bitcoin');
+
+// Outcomes of the swap client's swaps; anything else is still in progress.
+const SWAP_FAILED_OUTCOMES = new Set<Outcome>(['failed', 'refunded', 'lapsed', 'cancelled', 'needs_recovery']);
+const SEND_SETTLE_TIMEOUT_MS = 5 * 60_000;
 
 type ArkProvider = Pick<RestArkProvider, 'getInfo' | 'submitTx' | 'finalizeTx'>;
 type IndexerProvider = Pick<RestIndexerProvider, 'getVtxos' | 'getVirtualTxs'>;
@@ -81,7 +77,13 @@ export interface LightningPaymentQuote {
   totalSats: number;
 }
 
-type ArkadeSendRequest = Awaited<ReturnType<typeof requestLightningSend>> & { paymentHash: string };
+interface ArkadeSendRequest {
+  quote: Quote;
+  fundAmount: number;
+  paymentHash: string;
+  // The lockup the funding pays, where the solver's claim later reveals the preimage.
+  lockupPkScript: Uint8Array | null;
+}
 type PreparedPayment =
   | { provider: 'arkade'; quoteId: string; amount: number; request: ArkadeSendRequest }
   | { provider: 'satora'; quoteId: string; amount: number; response: { id: string; arkade_vhtlc_address: string } };
@@ -96,21 +98,26 @@ function satoraClaimTxid(swap: object): string | undefined {
 // Fallback only happens before any funds move - once a provider is funded,
 // the swap is committed to it. Both persist in-flight swaps so claims and
 // refunds resume after a restart.
+//
+// Arkade RFQ swaps go through the swap client. Swaps made by the wallet's
+// earlier swap code lock funds in a VHTLC, which the next swap release can no
+// longer settle, so the legacy manager stays only to finish those: it never
+// starts a new swap.
 export class LightningService {
   private wallet: IWallet | null = null;
   private arkProvider: ArkProvider | null = null;
   private indexerProvider: IndexerProvider | null = null;
   private swapStore: KeyValueRfqSwapStore | null = null;
-  private manager: RfqSwapManager | null = null;
+  private legacyManager: RfqSwapManager | null = null;
+  private swapClient: SwapClient | null = null;
+  private swapRepository: AssetSwapRepository | null = null;
+  private stopSwapUpdates: (() => void) | null = null;
   private satora: SatoraClient | null = null;
   private network: string | null = null;
   private scope: string | null = null;
 
-  // Required by sealClaimPacket, but no covclaimd deployment exists yet, so
-  // this key is never used to decrypt anything.
-  private readonly covclaimdPubkey = secp256k1.getPublicKey(secp256k1.keygen().secretKey, true);
-
-  // Latest swap state from the manager's events, for getInvoiceStatus().
+  // Latest swap state from each Arkade backend, for getInvoiceStatus().
+  private readonly latestSwapById = new Map<string, Swap>();
   private readonly latestByRfqId = new Map<string, RfqSwap>();
   // Which provider owns a swap id, so status polls are routed explicitly.
   private readonly providerById = new Map<string, SwapProvider>();
@@ -136,10 +143,33 @@ export class LightningService {
     // any other network Lightning reports itself unavailable instead of
     // failing mid-request.
     if (!isMainnet) return;
-    await Promise.all([this.initArkadeRfq(wallet, arkProvider, indexerProvider), this.initSatora(networkInfo, password)]);
+    await Promise.all([
+      this.initSwapClient(wallet),
+      this.initLegacyArkadeRfq(wallet, arkProvider, indexerProvider),
+      this.initSatora(networkInfo, password),
+    ]);
   }
 
-  private async initArkadeRfq(wallet: IWallet, arkProvider: ArkProvider, indexerProvider: IndexerProvider): Promise<void> {
+  private async initSwapClient(wallet: IWallet): Promise<void> {
+    try {
+      const repository = createSwapRepository(this.network as string, this.scope ?? '');
+      const client = createSwapClient({
+        wallet,
+        repository,
+        discovery: { localCards: [ARK_LABS_SOLVER_CARD] },
+        corridors: { lightning: { decode: decodeInvoice } },
+      });
+      this.stopSwapUpdates = client.onUpdate(({ swap }) => this.latestSwapById.set(swap.id, swap));
+      // Reads stored swaps and resumes any still in flight.
+      await client.ready;
+      this.swapRepository = repository;
+      this.swapClient = client;
+    } catch {
+      this.swapClient = null;
+    }
+  }
+
+  private async initLegacyArkadeRfq(wallet: IWallet, arkProvider: ArkProvider, indexerProvider: IndexerProvider): Promise<void> {
     try {
       const swapStore = new KeyValueRfqSwapStore(this.store, this.network as string, this.scope ?? '');
       const contracts = await wallet.getContractManager();
@@ -161,10 +191,10 @@ export class LightningService {
       await manager.restoreFromRepository();
       await manager.start();
       this.swapStore = swapStore;
-      this.manager = manager;
+      this.legacyManager = manager;
     } catch {
       this.swapStore = null;
-      this.manager = null;
+      this.legacyManager = null;
     }
   }
 
@@ -193,21 +223,25 @@ export class LightningService {
     this.scope = null;
     // Swap ids must not stay queryable after switching accounts.
     this.latestByRfqId.clear();
+    this.latestSwapById.clear();
     this.providerById.clear();
     this.preparedPayments.clear();
-    const manager = this.manager;
+    const manager = this.legacyManager;
+    const client = this.swapClient;
     const satora = this.satora;
-    this.manager = null;
+    this.stopSwapUpdates?.();
+    this.stopSwapUpdates = null;
+    this.legacyManager = null;
+    this.swapClient = null;
+    this.swapRepository = null;
     this.satora = null;
     this.swapStore = null;
     this.wallet = null;
     this.arkProvider = null;
     this.indexerProvider = null;
     await Promise.all([
-      manager
-        ? // locking must never block on this
-          Promise.race([manager.stop(), new Promise((resolve) => setTimeout(resolve, 3_000))]).catch(() => undefined)
-        : undefined,
+      manager ? withLockTimeout(manager.stop()) : undefined,
+      client ? withLockTimeout(client[Symbol.asyncDispose]()) : undefined,
       satora
         ? Promise.resolve()
             .then(() => satora.stopTracking())
@@ -216,18 +250,19 @@ export class LightningService {
     ]);
   }
 
+  // The legacy manager only finishes old swaps, so it doesn't make Lightning available.
   isAvailable(): boolean {
-    return this.manager !== null || this.satora !== null;
+    return this.swapClient !== null || this.satora !== null;
   }
 
   async createInvoice(amountSats: number): Promise<{ invoice: string; swapId: string; expiresAt: number }> {
     assertValidAmount(amountSats);
-    if (!this.satora && !this.manager) throw new Error('Lightning is not available');
+    if (!this.isAvailable()) throw new Error('Lightning is not available');
 
     // The payer funds a receive, so an RFQ failure here is always safe to retry on Satora.
-    if (this.manager && this.wallet) {
+    if (this.swapClient) {
       try {
-        return await this.createInvoiceViaArkadeRfq(this.manager, this.wallet, amountSats);
+        return await this.createInvoiceViaArkadeRfq(this.swapClient, amountSats);
       } catch {
         // fall through to Satora below
       }
@@ -245,48 +280,13 @@ export class LightningService {
   }
 
   private async createInvoiceViaArkadeRfq(
-    manager: RfqSwapManager,
-    wallet: IWallet,
+    client: SwapClient,
     amountSats: number,
   ): Promise<{ invoice: string; swapId: string; expiresAt: number }> {
-    const transport = nostrRfqTransport(DEV_PREVIEW_SOLVER);
-    try {
-      const result = await requestLightningReceive(wallet, transport, {
-        amount: amountSats,
-        amountSide: 'to',
-        covclaimdPubkey: this.covclaimdPubkey,
-        decodeInvoice,
-      });
-      const now = Math.floor(Date.now() / 1000);
-      const paymentHash = hex.encode(result.secrets.paymentHash);
-      const origin: RfqSwapOrigin = {
-        kind: 'lightning_receive',
-        lockupAddress: result.address,
-        profile: {
-          ...rfqSecretsProfile(result.secrets, paymentHash),
-          expectedAmount: result.expectedAmount,
-          payoutAddress: result.payoutAddress,
-        },
-      };
-      const swap: LightningReceiveSwap = {
-        kind: 'lightning_receive',
-        rfqId: result.rfqId,
-        state: 'pending',
-        lockupPkScript: result.swapPkScript,
-        lockup: { script: result.script, address: result.address },
-        paymentHash,
-        refundLocktime: result.quote.refund_locktime as number,
-        createdAt: now,
-        updatedAt: now,
-        expectedAmount: result.expectedAmount,
-      };
-      await manager.addSwap(swap, origin);
-      this.latestByRfqId.set(swap.rfqId, swap);
-      this.providerById.set(swap.rfqId, 'arkade');
-      return { invoice: result.invoice, swapId: result.rfqId, expiresAt: result.invoiceExpiresAt };
-    } finally {
-      await transport.close();
-    }
+    const swap = await client.receive({ via: 'lightning', amount: BigInt(amountSats) });
+    this.latestSwapById.set(swap.id, swap);
+    this.providerById.set(swap.id, 'arkade');
+    return { invoice: swap.artifact.bolt11, swapId: swap.id, expiresAt: swap.expiresAt };
   }
 
   // Step 1 of a payment: get a verified quote from a provider (Arkade RFQ
@@ -294,15 +294,15 @@ export class LightningService {
   // full cost before confirming.
   async preparePayment(invoice: string): Promise<LightningPaymentQuote> {
     assertValidAddress(invoice, 'invoice');
-    if (!this.satora && !this.manager) throw new Error('Lightning is not available');
+    if (!this.isAvailable()) throw new Error('Lightning is not available');
     const facts = decodeInvoice(invoice);
     this.dropExpiredQuotes();
 
     let quote: PreparedPayment | null = null;
-    if (this.manager && this.wallet) {
+    if (this.swapClient) {
       try {
-        const request = await this.requestArkadeRfqSend(this.wallet, invoice);
-        quote = { provider: 'arkade', quoteId: request.rfqId, amount: request.fundAmount, request };
+        const request = await this.requestArkadeRfqSend(this.swapClient, invoice);
+        quote = { provider: 'arkade', quoteId: request.quote.id, amount: request.fundAmount, request };
       } catch {
         // Nothing funded yet - safe to fall through to Satora below.
       }
@@ -340,8 +340,8 @@ export class LightningService {
     }
     if (!this.wallet) throw new Error('Lightning is not available');
     if (quote.provider === 'arkade') {
-      if (!this.manager) throw new Error('Lightning is not available');
-      return this.fundAndAwaitArkadeRfqSend(this.manager, this.wallet, this.indexerProvider as IndexerProvider, quote.request);
+      if (!this.swapClient) throw new Error('Lightning is not available');
+      return this.fundAndAwaitArkadeRfqSend(this.swapClient, this.indexerProvider as IndexerProvider, quote.request);
     }
     if (!this.satora) throw new Error('Lightning is not available');
     return this.fundAndAwaitSatoraSend(this.satora, this.wallet, quote.response, quote.amount);
@@ -382,65 +382,50 @@ export class LightningService {
   }
 
   // Quote only - no funds move, so this may fail over to Satora.
-  private async requestArkadeRfqSend(wallet: IWallet, invoice: string): Promise<ArkadeSendRequest> {
+  private async requestArkadeRfqSend(client: SwapClient, invoice: string): Promise<ArkadeSendRequest> {
     const facts = decodeInvoice(invoice);
-    const transport = nostrRfqTransport(DEV_PREVIEW_SOLVER);
-    try {
-      const result = await requestLightningSend(wallet, transport, { invoice: facts });
-      // The SDK only checks the quote covers the invoice; it has no upper bound.
-      assertLightningFee(result.fundAmount, facts.amountSats);
-      return { ...result, paymentHash: facts.paymentHash };
-    } finally {
-      await transport.close();
-    }
+    const quote = await client.quote({ give: ARKADE_BTC, to: invoice });
+    const fundAmount = Number(quote.give.amount);
+    // The client only checks the quote covers the invoice; it has no upper bound.
+    assertLightningFee(fundAmount, facts.amountSats);
+    const preparation = client.preparationOf(quote.id);
+    const lockupPkScript = preparation && 'lockup' in preparation ? preparation.lockup.pkScript : null;
+    return { quote, fundAmount, paymentHash: facts.paymentHash, lockupPkScript };
   }
 
   // From here the swap is committed to this provider.
   private async fundAndAwaitArkadeRfqSend(
-    manager: RfqSwapManager,
-    wallet: IWallet,
+    client: SwapClient,
     indexerProvider: IndexerProvider,
-    result: ArkadeSendRequest,
+    request: ArkadeSendRequest,
   ): Promise<{ amount: number; preimage: string; txid: string }> {
-    const fundingTxid = await wallet.send({ address: result.address, amount: result.fundAmount });
-    await this.addKnownTxid(fundingTxid);
-    const now = Math.floor(Date.now() / 1000);
-    const origin: RfqSwapOrigin = {
-      kind: 'lightning_send',
-      lockupAddress: result.address,
-      profile: rfqSecretsProfile(result.secrets, result.paymentHash),
-      fundingTxid,
-    };
-    const swap: LightningSendSwap = {
-      kind: 'lightning_send',
-      rfqId: result.rfqId,
-      state: 'pending',
-      lockupPkScript: result.swapPkScript,
-      lockup: { script: result.script, address: result.address },
-      paymentHash: result.paymentHash,
-      refundLocktime: result.quote.refund_locktime as number,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await manager.addSwap(swap, origin);
-    this.latestByRfqId.set(swap.rfqId, swap);
-    this.providerById.set(swap.rfqId, 'arkade');
+    const accepted = await client.accept(request.quote);
+    this.latestSwapById.set(accepted.id, accepted);
+    this.providerById.set(accepted.id, 'arkade');
+    if (accepted.fundingTxid) await this.addKnownTxid(accepted.fundingTxid);
 
-    // Rejects on 'failed'; 'refunded' resolves like a success would.
-    const outcome = await manager.waitForSwapCompletion(result.rfqId);
-    if (outcome.txid) await this.addKnownTxid(outcome.txid);
-    if (outcome.state !== 'settled') throw lightningPaymentFailed(outcome.state);
-    // The preimage is read from the chain, not taken from the solver.
-    const fate = await readLockupFate(indexerProvider, {
-      swapPkScript: result.swapPkScript,
-      paymentHash: result.paymentHash,
-    });
-    const preimage = fate.fate === 'claimed' ? hex.encode(fate.preimage) : '';
-    return { amount: result.fundAmount, preimage, txid: outcome.txid ?? fundingTxid };
+    const swap = await waitForFinishedSwap(client, accepted, SEND_SETTLE_TIMEOUT_MS);
+    const fundingTxid = swap.fundingTxid ?? accepted.fundingTxid ?? '';
+    await this.addKnownTxid(fundingTxid);
+    if (SWAP_FAILED_OUTCOMES.has(swap.outcome)) throw lightningPaymentFailed(swap.outcome);
+    if (swap.outcome !== 'paid') throw lightningPaymentPending(swap.outcome);
+    return { amount: request.fundAmount, preimage: await this.readSendPreimage(indexerProvider, request), txid: fundingTxid };
+  }
+
+  // The preimage is read from the chain, not taken from the solver. The
+  // invoice is already paid here, so a failed read must not report a failure.
+  private async readSendPreimage(indexerProvider: IndexerProvider, request: ArkadeSendRequest): Promise<string> {
+    if (!request.lockupPkScript) return '';
+    try {
+      const fate = await readLockupFate(indexerProvider, { swapPkScript: request.lockupPkScript, paymentHash: request.paymentHash });
+      return fate.fate === 'claimed' ? hex.encode(fate.preimage) : '';
+    } catch {
+      return '';
+    }
   }
 
   async getInvoiceStatus(swapId: string): Promise<{ status: string; completed: boolean; failed: boolean }> {
-    if (!this.manager && !this.satora) throw new Error('Lightning is not available');
+    if (!this.swapClient && !this.legacyManager && !this.satora) throw new Error('Lightning is not available');
     const provider = this.providerById.get(swapId);
 
     if (provider === 'satora' && this.satora) {
@@ -452,6 +437,9 @@ export class LightningService {
       return { status: swap.status, completed, failed };
     }
 
+    const clientSwap = this.latestSwapById.get(swapId);
+    if (clientSwap) return this.clientSwapStatus(clientSwap);
+
     const swap = this.latestByRfqId.get(swapId);
     if (!swap) return { status: 'unknown', completed: false, failed: false };
     const completed = swap.state === 'settled';
@@ -460,6 +448,21 @@ export class LightningService {
       await this.addKnownTxid(swap.claimTxid);
     }
     return { status: swap.state, completed, failed };
+  }
+
+  private async clientSwapStatus(swap: Swap): Promise<{ status: string; completed: boolean; failed: boolean }> {
+    const completed = swap.outcome === 'claimed' || swap.outcome === 'paid';
+    if (swap.outcome === 'claimed') await this.addKnownTxid((await this.receiveClaimTxid(swap.id)) ?? '');
+    return { status: swap.outcome, completed, failed: SWAP_FAILED_OUTCOMES.has(swap.outcome) };
+  }
+
+  // A receive's claim is the tx that lands in this wallet's history. Only the
+  // stored record keeps its txid, inside the corridor's profile.
+  private async receiveClaimTxid(swapId: string): Promise<string | undefined> {
+    const record = await this.swapRepository?.getSwapRecord(recordIdOf(swapId));
+    if (record?.family !== 'rfq') return undefined;
+    const claimTxid = record.profile.claimTxid;
+    return typeof claimTxid === 'string' ? claimTxid : undefined;
   }
 
   async getKnownTxids(): Promise<Set<string>> {
@@ -487,8 +490,8 @@ export class LightningService {
     if (swap.kind !== 'lightning_receive' || !swap.lockup) {
       throw new Error(`swap ${swap.rfqId} is not a claimable receive lockup`);
     }
-    // requestLightningReceive builds a VHTLC; the library's other lockup kind
-    // (an Arkade Script program) keeps no payout destination we can read here.
+    // Legacy receives lock in a VHTLC; the library's other lockup kind (an
+    // Arkade Script program) keeps no payout destination we can read here.
     const script = swap.lockup.script;
     if (!(script instanceof VHTLC.ScriptV2)) {
       throw new Error(`swap ${swap.rfqId}'s lockup is not a VHTLC this wallet can claim`);
@@ -526,4 +529,43 @@ export class LightningService {
       // the SDK re-surfaces the action on its next tick
     });
   }
+}
+
+// Locking must never block on a provider that won't stop.
+function withLockTimeout(stopping: Promise<unknown>): Promise<unknown> {
+  return Promise.race([stopping, new Promise((resolve) => setTimeout(resolve, 3_000))]).catch(() => undefined);
+}
+
+// The client names an RFQ swap `rfq:<id>` and stores its record under the bare id.
+function recordIdOf(swapId: string): string {
+  return swapId.startsWith('rfq:') ? swapId.slice('rfq:'.length) : swapId;
+}
+
+function isFinished(swap: Swap): boolean {
+  return swap.outcome === 'paid' || swap.outcome === 'claimed' || SWAP_FAILED_OUTCOMES.has(swap.outcome);
+}
+
+// Resolves with the swap once it is paid, claimed or failed, or as it stands at the deadline.
+function waitForFinishedSwap(client: SwapClient, accepted: Swap, timeoutMs: number): Promise<Swap> {
+  return new Promise((resolve) => {
+    let latest = accepted;
+    let finished = false;
+    let stopUpdates: (() => void) | null = null;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      stopUpdates?.();
+      resolve(latest);
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    // onUpdate replays every known swap's current outcome before streaming
+    // changes, so it may finish before it returns.
+    stopUpdates = client.onUpdate(({ swap }) => {
+      if (swap.id !== accepted.id) return;
+      latest = swap;
+      if (isFinished(swap)) finish();
+    });
+    if (finished) stopUpdates();
+  });
 }
