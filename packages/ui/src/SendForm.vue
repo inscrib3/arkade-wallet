@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import BusyLabel from './BusyLabel.vue';
 import LoadingHint from './LoadingHint.vue';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, ref, toRef, watch } from 'vue';
 import { useWalletClient } from './wallet-client-key.js';
 import { useNetworkInfo, useWalletBalance } from './composables/useWalletState.js';
 import { getArkadeExplorerTxUrl, getMempoolTxUrl, decodeInvoice, classifyPaymentTarget, type LightningPaymentQuote, type OnchainSendQuote } from '@inscrib3/core';
 import TxList from './TxList.vue';
 import { coinKey, useCoinControl } from './composables/useCoinControl.js';
+import { useSendTarget } from './composables/useSendTarget.js';
 import CoinControlPanel from './CoinControlPanel.vue';
 
 // Embedded in SendView, which owns the recipient field and passes it in:
@@ -14,15 +15,32 @@ import CoinControlPanel from './CoinControlPanel.vue';
 // decides the mode ('onchain' is a collaborative exit through the server).
 const props = defineProps<{ recipient: string }>();
 
-type SendMode = 'ark' | 'onchain' | 'lightning';
-const mode = ref<SendMode>('ark');
-const address = ref('');
-const amountSats = ref('');
 const loading = ref(false);
 const txid = ref('');
 const error = ref('');
 
-const lightningInvoice = ref('');
+const txList = ref<InstanceType<typeof TxList> | null>(null);
+
+const { network, esploraUrl, refresh: refreshNetwork } = useNetworkInfo();
+const { balance, loading: balanceLoading, refresh: refreshBalance } = useWalletBalance();
+
+const availableSats = computed<number | null>(() => balance.value?.available ?? null);
+const {
+  mode,
+  address,
+  lightningInvoice,
+  amountSats,
+  sendingMaxOnchain,
+  maxAvailableSats,
+  setMax,
+  onAmountEdited,
+  clearAfterSend,
+} = useSendTarget(toRef(props, 'recipient'), availableSats, classifyPaymentTarget);
+
+watch(() => props.recipient, () => {
+  error.value = '';
+});
+
 const lightningAvailable = ref<boolean | null>(null);
 const lightningPreimage = ref('');
 const lightningQuote = ref<LightningPaymentQuote | null>(null);
@@ -41,43 +59,6 @@ const lightningInvoiceAmountSats = computed(() => {
     return null;
   }
 });
-
-// True while `amountSats` came from a BIP21 URI rather than the user.
-const amountFromUri = ref(false);
-
-const detection = computed(() => classifyPaymentTarget(props.recipient));
-
-watch(() => props.recipient, () => {
-  error.value = '';
-  const result = detection.value;
-  if (!result.ok) return;
-  const { rail, target, amountSats: uriAmount } = result.target;
-
-  if (rail === 'ark') mode.value = 'ark';
-  else if (rail === 'lightning') mode.value = 'lightning';
-  else mode.value = 'onchain';
-
-  if (rail === 'lightning') {
-    lightningInvoice.value = target;
-    address.value = '';
-  } else {
-    address.value = target;
-    lightningInvoice.value = '';
-    // Only a URI-filled amount is replaced or cleared, never one the user typed.
-    if (uriAmount !== undefined) {
-      amountSats.value = String(uriAmount);
-      amountFromUri.value = true;
-    } else if (amountFromUri.value) {
-      amountSats.value = '';
-      amountFromUri.value = false;
-    }
-  }
-}, { immediate: true });
-
-const txList = ref<InstanceType<typeof TxList> | null>(null);
-
-const { network, esploraUrl, refresh: refreshNetwork } = useNetworkInfo();
-const { balance, loading: balanceLoading, refresh: refreshBalance } = useWalletBalance();
 
 const client = useWalletClient();
 onMounted(() => {
@@ -100,23 +81,6 @@ const explorerLink = computed(() => {
   return url ? { url, label: 'View on Arkade Explorer' } : null;
 });
 
-// Offboard fees come out of the VTXO total, so sending the raw `available`
-// as an exact amount fails. Max remembers it was max and sends "everything
-// after fees" (amount undefined) unless edited.
-const sendingMaxOnchain = ref(false);
-
-const maxAvailableSats = computed<number | null>(() => {
-  if (!balance.value) return null;
-  if (mode.value === 'ark' || mode.value === 'onchain') return balance.value.available;
-  return null;
-});
-
-function setMax() {
-  if (maxAvailableSats.value === null) return;
-  amountSats.value = String(maxAvailableSats.value);
-  sendingMaxOnchain.value = mode.value === 'onchain';
-}
-
 // Ark exit fee, added on top of the amount; refreshed as the user types.
 const exitQuote = ref<OnchainSendQuote | null>(null);
 const exitQuoteError = ref('');
@@ -138,12 +102,6 @@ watch([mode, address, amountSats, sendingMaxOnchain], () => {
     }
   }, 400);
 });
-
-function onAmountEdited() {
-  sendingMaxOnchain.value = false;
-  // The user has taken the amount over, so a later paste must not clear it.
-  amountFromUri.value = false;
-}
 
 // --- Coin control (Ark mode only) ---
 const {
@@ -201,8 +159,7 @@ async function send() {
     }
     txid.value = result;
     sentOnchain.value = mode.value !== 'ark';
-    amountSats.value = '';
-    sendingMaxOnchain.value = false;
+    clearAfterSend();
     resetCoinControl();
     txList.value?.refresh();
     void refreshBalance();
