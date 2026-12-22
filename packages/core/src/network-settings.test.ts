@@ -5,7 +5,7 @@ import {
   loadNetworkSettings,
   saveNetworkSettings,
   describeNetwork,
-  getDelegateUrl,
+  getExecutorUrl,
   getArkadeExplorerTxUrl,
   getMempoolTxUrl,
 } from './network-settings.js';
@@ -76,42 +76,43 @@ describe('describeNetwork', () => {
   });
 });
 
-describe('getDelegateUrl', () => {
-  test('mainnet resolves to the Arkade delegation service', () => {
+describe('getExecutorUrl', () => {
+  test('mainnet resolves to the Arkade executor service', () => {
     const mainnet = NETWORK_PRESETS.find((p) => p.network === 'bitcoin')!;
-    expect(getDelegateUrl(mainnet.arkServerUrl)).toBe('https://delegate.arkade.money');
+    expect(getExecutorUrl(mainnet.arkServerUrl)).toBe('https://executor.arkade.sh');
   });
 
-  test('mutinynet resolves to the Mutinynet delegation service', () => {
+  test('mutinynet resolves to the Mutinynet executor service', () => {
     const mutinynet = NETWORK_PRESETS.find((p) => p.network === 'mutinynet')!;
-    expect(getDelegateUrl(mutinynet.arkServerUrl)).toBe('https://delegator.mutinynet.arkade.sh');
+    expect(getExecutorUrl(mutinynet.arkServerUrl)).toBe('https://executor.mutinynet.arkade.sh');
   });
-  // Regression for issue #1: without a delegate the Mutinynet preset built a
-  // 2-leaf address, so an imported seed showed a different address than the Arkade wallet.
-  test('other spellings of the mutinynet URL still resolve the delegate and the preset', () => {
+
+  // Regression for issue #1 and #21: alternate spellings of the preset URL must
+  // still resolve the preset's executor so the derived address matches Arkade's wallet.
+  test('other spellings of the mutinynet URL still resolve the executor and the preset', () => {
     for (const url of ['https://mutinynet.arkade.sh/', 'HTTPS://MUTINYNET.ARKADE.SH', 'https://mutinynet.arkade.sh:443', 'https://mutinynet.arkade.sh./']) {
-      expect(getDelegateUrl(url)).toBe('https://delegator.mutinynet.arkade.sh');
+      expect(getExecutorUrl(url)).toBe('https://executor.mutinynet.arkade.sh');
       expect(describeNetwork({ arkServerUrl: url, esploraUrl: 'https://mutinynet.com/api' })).toMatchObject({ network: 'mutinynet', isTestnet: true });
     }
   });
 
-  // A stranger's delegate key must never end up in a script a custom
+  // A stranger's executor keys must never end up in a script a custom
   // server never agreed to sign.
-  test('a custom server never inherits a delegate', () => {
-    expect(getDelegateUrl('https://my-own-server.example')).toBeNull();
+  test('a custom server never inherits an executor', () => {
+    expect(getExecutorUrl('https://my-own-server.example')).toBeNull();
   });
 
   // Regression: another spelling of the mainnet URL counted as "Custom", so
-  // the delegate leaf was dropped and funds at the 3-leaf address seemed gone.
-  test('other spellings of the mainnet URL still resolve the delegate and the preset', () => {
+  // executor delegation was dropped and funds at the delegated address seemed gone.
+  test('other spellings of the mainnet URL still resolve the executor and the preset', () => {
     for (const url of ['https://arkade.computer/', 'HTTPS://ARKADE.COMPUTER', 'https://arkade.computer:443', 'https://arkade.computer./']) {
-      expect(getDelegateUrl(url)).toBe('https://delegate.arkade.money');
+      expect(getExecutorUrl(url)).toBe('https://executor.arkade.sh');
       expect(describeNetwork({ arkServerUrl: url, esploraUrl: 'https://mempool.arkade.sh/api' })).toMatchObject({ network: 'bitcoin', isTestnet: false });
     }
   });
 
   test('a different host is still not the preset', () => {
-    expect(getDelegateUrl('https://arkade.computer.evil.example')).toBeNull();
+    expect(getExecutorUrl('https://arkade.computer.evil.example')).toBeNull();
   });
 });
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import type { ArkadeInfo, DelegateInfo } from '@arkade-os/sdk';
+import type { ArkadeInfo, ExecutorInfo } from '@arkade-os/sdk';
 import { buildConnectionInfo } from './connection-info.js';
 import { NETWORK_PRESETS } from './network-settings.js';
 
@@ -16,10 +16,11 @@ const arkInfo = {
   boardingExitDelay: 7776256n,
 } as unknown as ArkadeInfo;
 
-const delegateInfo: DelegateInfo = {
-  pubkey: '026d7d45360014bce9a8ad30a10c28dd1571a22a2e90c9682268404d37b5b114a6',
-  fee: '0',
-  delegateAddress: 'ark1qzpq904test',
+const executorInfo: ExecutorInfo = {
+  version: 'v0.0.9',
+  network: 'bitcoin',
+  batchCosignerPubkey: '020d3db2200cf50254c66424b4ef06f5b62f5606ba45636c54a372bacad4f0a515',
+  operatorPubkey: '038202bebddeb1f7442803897a85eaf3ce9254d07df0172fc3725ab5f0d097779c',
 };
 
 describe('buildConnectionInfo', () => {
@@ -43,30 +44,31 @@ describe('buildConnectionInfo', () => {
     expect(info.unilateralExitDelay).toBeNull();
   });
 
-  test('a custom server with no delegate reports no delegation service', () => {
+  test('a custom server with no executor reports no executor service', () => {
     const custom = { arkServerUrl: 'https://my-own.example', esploraUrl: 'https://my-own.example/api' };
     const info = buildConnectionInfo(custom, null, null, null);
-    expect(info.delegateUrl).toBeNull();
-    expect(info.delegateReachable).toBe(false);
+    expect(info.executorUrl).toBeNull();
+    expect(info.executorReachable).toBe(false);
     expect(info.network).toBe('custom');
   });
 
-  test('a reachable delegator reports its pubkey, fee and address', () => {
-    const info = buildConnectionInfo(settings, arkInfo, 'https://delegate.arkade.money', delegateInfo);
-    expect(info.delegateUrl).toBe('https://delegate.arkade.money');
-    expect(info.delegateReachable).toBe(true);
-    expect(info.delegatePubkey).toBe(delegateInfo.pubkey);
-    expect(info.delegateFeeSats).toBe('0');
-    expect(info.delegateAddress).toBe('ark1qzpq904test');
+  test('a reachable executor reports its version, cosigner key and max fee', () => {
+    const info = buildConnectionInfo(settings, arkInfo, 'https://executor.arkade.sh', executorInfo);
+    expect(info.executorUrl).toBe('https://executor.arkade.sh');
+    expect(info.executorReachable).toBe(true);
+    expect(info.executorVersion).toBe('v0.0.9');
+    expect(info.executorPubkey).toBe(executorInfo.batchCosignerPubkey);
+    expect(info.executorMaxFeeSats).toBe('1000');
   });
 
-  // The distinction that matters for the UI: "this network has no delegator"
-  // must not look the same as "the delegator is down", because the second one
+  // The distinction that matters for the UI: "this network has no executor"
+  // must not look the same as "the executor is down", because the second one
   // means VTXOs silently stop being renewed while the wallet is closed.
-  test('a configured but unreachable delegator keeps its URL and reports it down', () => {
-    const info = buildConnectionInfo(settings, arkInfo, 'https://delegate.arkade.money', null);
-    expect(info.delegateUrl).toBe('https://delegate.arkade.money');
-    expect(info.delegateReachable).toBe(false);
-    expect(info.delegatePubkey).toBeNull();
+  test('a configured but unreachable executor keeps its URL and reports it down', () => {
+    const info = buildConnectionInfo(settings, arkInfo, 'https://executor.arkade.sh', null);
+    expect(info.executorUrl).toBe('https://executor.arkade.sh');
+    expect(info.executorReachable).toBe(false);
+    expect(info.executorVersion).toBeNull();
+    expect(info.executorPubkey).toBeNull();
   });
 });

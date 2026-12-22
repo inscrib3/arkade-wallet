@@ -1,22 +1,45 @@
 import { hex } from '@scure/base';
-import { secp256k1 } from '@noble/curves/secp256k1.js';
-import { contractSigner, VHTLC, type IWallet, type RestArkProvider, type RestIndexerProvider } from '@arkade-os/sdk';
+import { ripemd160 } from '@noble/hashes/legacy.js';
 import {
+  ArkAddress,
+  UnifiedHTLC,
+  arkade,
+  contractSigner,
+  networkFromOperatorInfo,
+  provisionClaimSecret,
+  provisionRefundKey,
+  toXOnly,
+  type IWallet,
+  type ProvisionedKey,
+  type RestArkProvider,
+  type RestIndexerProvider,
+} from '@arkade-os/sdk';
+import {
+  LOCKTIME_THRESHOLD,
   RfqSwapManager,
   arkadeRefunder,
+  deriveLightningReceive,
+  lightningReceiveRequest,
+  lightningSendRequest,
   preimageForSwapRecord,
   pushClaim,
   readLockupFate,
-  requestLightningReceive,
-  requestLightningSend,
+  registerLockupContract,
   rfqClaimSecretOf,
   rfqSecretsProfile,
+  unilateralClaimDelay,
+  unilateralRefundDelay,
+  verifyLockupAddress,
+  verifyReceiveInvoice,
   type LightningReceiveSwap,
   type LightningSendSwap,
   type LockupVtxo,
+  type RfqQuote,
   type RfqSwap,
   type RfqSwapOrigin,
+  type RfqTransport,
 } from '@arkade-os/swap/protocol';
+import { RFQ_CONTRACT_VERSIONS_KEY, RFQ_CONTRACT_VERSION_KEY, UNIFIED_HTLC_V1 } from '@arkade-os/swap/rfq-contract';
 import { nostrRfqTransport } from '@arkade-os/swap/nostr';
 import { Client as SatoraClient, type SwapActions } from '@satora/swap';
 import type { KeyValueStore } from './key-value-store.js';
@@ -81,10 +104,35 @@ export interface LightningPaymentQuote {
   totalSats: number;
 }
 
-type ArkadeSendRequest = Awaited<ReturnType<typeof requestLightningSend>> & { paymentHash: string };
+interface ArkadeSendRequest {
+  rfqId: string;
+  quote: RfqQuote;
+  secrets: ProvisionedKey;
+  address: string;
+  fundAmount: number;
+  swapPkScript: Uint8Array;
+  script: InstanceType<typeof arkade.ArkadeProgramScript>;
+  paymentHash: string;
+}
 type PreparedPayment =
   | { provider: 'arkade'; quoteId: string; amount: number; request: ArkadeSendRequest }
   | { provider: 'satora'; quoteId: string; amount: number; response: { id: string; arkade_vhtlc_address: string } };
+
+async function requestUnifiedQuote(
+  transport: RfqTransport,
+  buildPayload: (rfqId: string) => Record<string, unknown>,
+): Promise<{ rfqId: string; quote: RfqQuote }> {
+  const rfqId = crypto.randomUUID();
+  const quote = await transport.requestQuote({
+    ...buildPayload(rfqId),
+    rfq_id: rfqId,
+    [RFQ_CONTRACT_VERSIONS_KEY]: [UNIFIED_HTLC_V1],
+  });
+  if (quote[RFQ_CONTRACT_VERSION_KEY] !== UNIFIED_HTLC_V1) {
+    throw new Error(`Unsupported HTLC contract version ${String(quote[RFQ_CONTRACT_VERSION_KEY])}`);
+  }
+  return { rfqId, quote };
+}
 
 // arkade_claim_txid only exists on the Arkade members of Satora's swap union.
 function satoraClaimTxid(swap: object): string | undefined {
@@ -105,10 +153,6 @@ export class LightningService {
   private satora: SatoraClient | null = null;
   private network: string | null = null;
   private scope: string | null = null;
-
-  // Required by sealClaimPacket, but no covclaimd deployment exists yet, so
-  // this key is never used to decrypt anything.
-  private readonly covclaimdPubkey = secp256k1.getPublicKey(secp256k1.keygen().secretKey, true);
 
   // Latest swap state from the manager's events, for getInvoiceStatus().
   private readonly latestByRfqId = new Map<string, RfqSwap>();
@@ -251,39 +295,77 @@ export class LightningService {
   ): Promise<{ invoice: string; swapId: string; expiresAt: number }> {
     const transport = nostrRfqTransport(DEV_PREVIEW_SOLVER);
     try {
-      const result = await requestLightningReceive(wallet, transport, {
-        amount: amountSats,
-        amountSide: 'to',
-        covclaimdPubkey: this.covclaimdPubkey,
-        decodeInvoice,
-      });
+      const [secrets, payoutAddress, info] = await Promise.all([
+        provisionClaimSecret(wallet),
+        wallet.getAddress(),
+        wallet.getOperatorInfo({ requireLive: true }),
+      ]);
+      const paymentHash = hex.encode(secrets.paymentHash);
+      const { rfqId, quote } = await requestUnifiedQuote(transport, (id) =>
+        lightningReceiveRequest({
+          rfqId: id,
+          paymentHash,
+          payoutAddress,
+          payoutPubkey: secrets.pubkey,
+          amount: amountSats,
+          amountSide: 'to',
+        }),
+      );
+      const expectedAmount = Number(quote.to_amount);
+      if (!Number.isSafeInteger(expectedAmount) || expectedAmount !== amountSats) {
+        throw new Error(`Lightning receive quote pays ${String(quote.to_amount)} sats, asked ${amountSats}`);
+      }
       const now = Math.floor(Date.now() / 1000);
-      const paymentHash = hex.encode(result.secrets.paymentHash);
+      const network = networkFromOperatorInfo(info);
+      const operatorPubkey = toXOnly(hex.decode(info.signerPubkey), 'operator signer key');
+      const claimDelay = unilateralClaimDelay(Number(info.unilateralExitDelay));
+      const derived = deriveLightningReceive(
+        {
+          quote,
+          paymentHash,
+          payoutPubkey: secrets.pubkey,
+          payoutAddress,
+          operatorPubkey,
+          claimDelay,
+          hrp: network.hrp,
+          now,
+        },
+        UNIFIED_HTLC_V1,
+      );
+      const { payDeadline } = verifyReceiveInvoice({
+        invoice: derived.invoice,
+        decode: decodeInvoice,
+        paymentHash,
+        quote,
+      });
+      const contracts = await wallet.getContractManager();
+      await registerLockupContract(contracts, derived.script, derived.address, { scope: wallet });
+
       const origin: RfqSwapOrigin = {
         kind: 'lightning_receive',
-        lockupAddress: result.address,
+        lockupAddress: derived.address,
         profile: {
-          ...rfqSecretsProfile(result.secrets, paymentHash),
-          expectedAmount: result.expectedAmount,
-          payoutAddress: result.payoutAddress,
+          ...rfqSecretsProfile(secrets, paymentHash),
+          expectedAmount,
+          payoutAddress,
         },
       };
       const swap: LightningReceiveSwap = {
         kind: 'lightning_receive',
-        rfqId: result.rfqId,
+        rfqId,
         state: 'pending',
-        lockupPkScript: result.swapPkScript,
-        lockup: { script: result.script, address: result.address },
+        lockupPkScript: derived.swapPkScript,
+        lockup: { script: derived.script, address: derived.address },
         paymentHash,
-        refundLocktime: result.quote.refund_locktime as number,
+        refundLocktime: derived.refundLocktime,
         createdAt: now,
         updatedAt: now,
-        expectedAmount: result.expectedAmount,
+        expectedAmount,
       };
       await manager.addSwap(swap, origin);
       this.latestByRfqId.set(swap.rfqId, swap);
       this.providerById.set(swap.rfqId, 'arkade');
-      return { invoice: result.invoice, swapId: result.rfqId, expiresAt: result.invoiceExpiresAt };
+      return { invoice: derived.invoice, swapId: rfqId, expiresAt: payDeadline };
     } finally {
       await transport.close();
     }
@@ -386,10 +468,94 @@ export class LightningService {
     const facts = decodeInvoice(invoice);
     const transport = nostrRfqTransport(DEV_PREVIEW_SOLVER);
     try {
-      const result = await requestLightningSend(wallet, transport, { invoice: facts });
+      const [secrets, info] = await Promise.all([
+        provisionRefundKey(wallet),
+        wallet.getOperatorInfo({ requireLive: true }),
+      ]);
+      const { rfqId, quote } = await requestUnifiedQuote(transport, (id) =>
+        lightningSendRequest({
+          rfqId: id,
+          invoice: facts.raw,
+          refundAddress: secrets.address,
+          senderPubkey: secrets.pubkey,
+        }),
+      );
+      const now = Math.floor(Date.now() / 1000);
+      const fundAmount = Number(quote.from_amount);
+      const takeAmount = Number(quote.to_amount);
+      if (
+        !Number.isSafeInteger(fundAmount) ||
+        fundAmount < facts.amountSats ||
+        takeAmount !== facts.amountSats ||
+        quote.profile?.amount !== String(fundAmount) ||
+        quote.profile?.asset !== undefined ||
+        quote.profile?.emulator_pubkey !== undefined
+      ) {
+        throw new Error('Invalid Lightning send quote amounts');
+      }
+      if (
+        typeof quote.refund_locktime !== 'number' ||
+        !Number.isSafeInteger(quote.refund_locktime) ||
+        quote.refund_locktime < LOCKTIME_THRESHOLD ||
+        !Number.isSafeInteger(quote.valid_until) ||
+        now >= quote.valid_until
+      ) {
+        throw new Error('Invalid or expired Lightning send quote locktime');
+      }
       // The SDK only checks the quote covers the invoice; it has no upper bound.
-      assertLightningFee(result.fundAmount, facts.amountSats);
-      return { ...result, paymentHash: facts.paymentHash };
+      assertLightningFee(fundAmount, facts.amountSats);
+
+      const network = networkFromOperatorInfo(info);
+      const operatorPubkey = toXOnly(hex.decode(info.signerPubkey), 'operator signer key');
+      const claimDelay = unilateralClaimDelay(Number(info.unilateralExitDelay));
+      const soloDelay = quote.profile?.refund_without_receiver_delay;
+      if (
+        typeof soloDelay !== 'number' ||
+        !Number.isSafeInteger(soloDelay) ||
+        soloDelay < claimDelay ||
+        soloDelay % 512 !== 0 ||
+        soloDelay > 65535 * 512 ||
+        soloDelay < quote.refund_locktime - now
+      ) {
+        throw new Error('Invalid Lightning send quote refund_without_receiver_delay');
+      }
+      const receiverPkScriptHex = quote.profile?.receiver_pk_script;
+      if (typeof receiverPkScriptHex !== 'string' || !/^5120[0-9a-f]{64}$/.test(receiverPkScriptHex)) {
+        throw new Error('Lightning send quote is missing valid profile.receiver_pk_script');
+      }
+      if (secrets.pkScript.length !== 34 || secrets.pkScript[0] !== 0x51 || secrets.pkScript[1] !== 0x20) {
+        throw new Error('Refund destination must be a P2TR script');
+      }
+      const script = UnifiedHTLC.script({
+        rail: 'arkade',
+        sender: secrets.pubkey,
+        receiver: toXOnly(hex.decode(quote.solver_pubkey), 'solver key'),
+        operatorKey: operatorPubkey,
+        preimageHash: ripemd160(hex.decode(facts.paymentHash)),
+        refundLocktime: BigInt(quote.refund_locktime),
+        claimDelay: { type: 'seconds', value: BigInt(claimDelay) },
+        jointRefundDelay: { type: 'seconds', value: BigInt(unilateralRefundDelay(claimDelay)) },
+        soloRefundDelay: { type: 'seconds', value: BigInt(soloDelay) },
+        senderScript: secrets.pkScript.slice(2),
+        receiverScript: hex.decode(receiverPkScriptHex).slice(2),
+        minClaimSat: BigInt(fundAmount),
+        claimFeeCapSat: 0n,
+      });
+      const address = script.address(network.hrp, operatorPubkey).encode();
+      verifyLockupAddress(quote, address);
+      const contracts = await wallet.getContractManager();
+      await registerLockupContract(contracts, script, address, { scope: wallet });
+
+      return {
+        rfqId,
+        quote,
+        secrets,
+        address,
+        fundAmount,
+        swapPkScript: script.pkScript,
+        script,
+        paymentHash: facts.paymentHash,
+      };
     } finally {
       await transport.close();
     }
@@ -487,23 +653,22 @@ export class LightningService {
     if (swap.kind !== 'lightning_receive' || !swap.lockup) {
       throw new Error(`swap ${swap.rfqId} is not a claimable receive lockup`);
     }
-    // requestLightningReceive builds a VHTLC; the library's other lockup kind
-    // (an Arkade Script program) keeps no payout destination we can read here.
     const script = swap.lockup.script;
-    if (!(script instanceof VHTLC.ScriptV2)) {
+    if (!(script instanceof arkade.ArkadeProgramScript)) {
       throw new Error(`swap ${swap.rfqId}'s lockup is not a VHTLC this wallet can claim`);
     }
     const record = await this.swapStore.getRfqSwap(swap.rfqId);
     if (!record) throw new Error(`no stored record for receive swap ${swap.rfqId}`);
     const claimSecret = rfqClaimSecretOf(record);
     if (!claimSecret) throw new Error(`swap ${swap.rfqId} has no claim secret`);
+    const payoutAddress = (record.profile as { payoutAddress?: unknown }).payoutAddress;
+    if (typeof payoutAddress !== 'string' || !payoutAddress) {
+      throw new Error(`swap ${swap.rfqId}'s covenant carries no payout destination`);
+    }
 
     const receiver = await contractSigner(this.wallet, claimSecret.signingDescriptor);
     const preimage = await preimageForSwapRecord(this.wallet, claimSecret);
-    const destinationPkScript = script.options.nonInteractiveParameters?.receiverPkScript;
-    if (!destinationPkScript) {
-      throw new Error(`swap ${swap.rfqId}'s covenant carries no payout destination`);
-    }
+    const destinationPkScript = ArkAddress.decode(payoutAddress).pkScript;
 
     return pushClaim(this.arkProvider, {
       contract: script,
