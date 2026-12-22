@@ -72,30 +72,30 @@ onMounted(loadConnection);
 
       <div class="conn-card">
         <div class="conn-head">
-          <h3>Delegator</h3>
+          <h3>Executor</h3>
           <span
             class="badge"
-            :class="!connection.delegateUrl ? 'none' : connection.delegateReachable ? 'ok' : 'down'"
+            :class="!connection.executorUrl ? 'none' : connection.executorReachable ? 'ok' : 'down'"
           >
-            {{ !connection.delegateUrl ? 'None' : connection.delegateReachable ? 'Reachable' : 'Unreachable' }}
+            {{ !connection.executorUrl ? 'None' : connection.executorReachable ? 'Reachable' : 'Unreachable' }}
           </span>
         </div>
-        <template v-if="connection.delegateUrl">
+        <template v-if="connection.executorUrl">
           <dl>
-            <div><dt>URL</dt><dd class="mono">{{ connection.delegateUrl }}</dd></div>
-            <div v-if="connection.delegatePubkey"><dt>Delegate key</dt><dd class="mono">{{ shortKey(connection.delegatePubkey) }}</dd></div>
-            <div v-if="connection.delegateFeeSats"><dt>Fee</dt><dd>{{ connection.delegateFeeSats }} sats</dd></div>
-            <div v-if="connection.delegateAddress"><dt>Its address</dt><dd class="mono">{{ shortKey(connection.delegateAddress) }}</dd></div>
+            <div><dt>URL</dt><dd class="mono">{{ connection.executorUrl }}</dd></div>
+            <div v-if="connection.executorVersion"><dt>Version</dt><dd class="mono">{{ connection.executorVersion }}</dd></div>
+            <div v-if="connection.executorPubkey"><dt>Cosigner key</dt><dd class="mono">{{ shortKey(connection.executorPubkey) }}</dd></div>
+            <div v-if="connection.executorMaxFeeSats"><dt>Max fee</dt><dd>{{ connection.executorMaxFeeSats }} sats</dd></div>
           </dl>
           <p class="hint">
-            Keeps your VTXOs renewing while the wallet is closed. It can only co-sign a renewal you pre-signed to your own address — it can never move funds anywhere else.
+            Boards onchain deposits and renews your VTXOs in place while the wallet is closed. The contract script locks funds back to your own key — it can never move funds anywhere else.
           </p>
-          <p v-if="!connection.delegateReachable" class="hint warning">
-            The delegator isn't answering. Your funds are safe, but renewals won't happen while the wallet is closed until it's back.
+          <p v-if="!connection.executorReachable" class="hint warning">
+            The executor isn't answering. Your funds are safe, but boarding and renewals won't happen while the wallet is closed until it's back.
           </p>
         </template>
         <p v-else class="hint">
-          This network has no delegation service, so VTXOs only renew while the wallet is open.
+          This network has no executor service, so VTXOs only renew while the wallet is open.
         </p>
       </div>
 

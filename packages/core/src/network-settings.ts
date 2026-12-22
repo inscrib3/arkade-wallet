@@ -13,9 +13,15 @@ export interface NetworkPreset {
   displayName: string;
   arkServerUrl: string;
   esploraUrl: string;
-  // Its pubkey becomes a third tapleaf, which changes the derived address.
-  delegateUrl?: string;
+  // Registers renewal and boarding watches, which changes the derived receive addresses.
+  executorUrl?: string;
 }
+
+// Matches arkade-os/wallet's getExecutorParams on bitcoin and mutinynet.
+export const EXECUTOR_DELEGATION_OPTIONS = {
+  renewalWindow: 30 * 60,
+  maxFee: 1_000,
+} as const;
 
 // Signet is not a preset; it still works as a custom URL.
 export const NETWORK_PRESETS: NetworkPreset[] = [
@@ -24,14 +30,14 @@ export const NETWORK_PRESETS: NetworkPreset[] = [
     displayName: 'Mainnet',
     arkServerUrl: 'https://arkade.computer',
     esploraUrl: 'https://mempool.arkade.sh/api',
-    delegateUrl: 'https://delegate.arkade.money',
+    executorUrl: 'https://executor.arkade.sh',
   },
   {
     network: 'mutinynet',
     displayName: 'Mutinynet (testnet)',
     arkServerUrl: 'https://mutinynet.arkade.sh',
     esploraUrl: 'https://mutinynet.com/api',
-    delegateUrl: 'https://delegator.mutinynet.arkade.sh',
+    executorUrl: 'https://executor.mutinynet.arkade.sh',
   },
 ];
 
@@ -97,10 +103,10 @@ const KNOWN_NETWORKS: Record<string, NetworkPreset> = Object.fromEntries(
   NETWORK_PRESETS.map((preset) => [preset.arkServerUrl, preset]),
 );
 
-// Presets only: pointing a custom server at Ark Labs' delegator would put a
-// key into scripts that server never agreed to.
-export function getDelegateUrl(arkServerUrl: string): string | null {
-  return KNOWN_NETWORKS[canonicalServerUrl(arkServerUrl)]?.delegateUrl ?? null;
+// Presets only: pointing a custom server at Ark Labs' executor would put its
+// keys into scripts that server never agreed to.
+export function getExecutorUrl(arkServerUrl: string): string | null {
+  return KNOWN_NETWORKS[canonicalServerUrl(arkServerUrl)]?.executorUrl ?? null;
 }
 
 export function describeNetwork(settings: NetworkSettings): NetworkInfo {

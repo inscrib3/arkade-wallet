@@ -1,4 +1,6 @@
 import type { Page } from '@playwright/test';
+import { ExecutorContractHandler, getNetwork } from '@arkade-os/sdk';
+import { hex } from '@scure/base';
 
 // Captured from https://arkade.computer/v1/info, without the deprecated signers.
 const ARK_SERVER_INFO = {
@@ -25,15 +27,67 @@ const ARK_SERVER_INFO = {
   maxOpReturnOutputs: '2',
 };
 
-// Captured from https://delegate.arkade.money/v1/delegator/info.
-const DELEGATE_ADDRESS =
-  'ark1qzpq904am6clw3pgqwyh4p02708fy4xs0hcpwt7rwfdttuxsjameey7utqna2a6tc5pp998fa8ah36x7y55r7x7r8gvrzeh6swjl2lpft4vdjy';
-const DELEGATOR_INFO = {
-  pubkey: '026d7d45360014bce9a8ad30a10c28dd1571a22a2e90c9682268404d37b5b114a6',
-  fee: '0',
-  delegatorAddress: DELEGATE_ADDRESS,
-  delegateAddress: DELEGATE_ADDRESS,
+// Captured from https://executor.arkade.sh/v1/info.
+const EXECUTOR_INFO = {
+  version: 'v0.0.9',
+  network: 'bitcoin',
+  batchCosignerPubkey: '020d3db2200cf50254c66424b4ef06f5b62f5606ba45636c54a372bacad4f0a515',
+  operatorPubkey: '038202bebddeb1f7442803897a85eaf3ce9254d07df0172fc3725ab5f0d097779c',
+  sealingPubkey: '03286cd6cbdc3498be0934d6b19ae82f70d0b9bb145b2e89c179dfc788e1217308',
 };
+
+// Decodes a positive Bitcoin ScriptNum hex string as sent in Executor delegation variables.
+function decodeScriptNum(encodedHex: string): number {
+  const bytes = hex.decode(encodedHex);
+  if (bytes.length === 0) return 0;
+  let result = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const byte = i === bytes.length - 1 ? bytes[i] & 0x7f : bytes[i];
+    result += byte * 2 ** (8 * i);
+  }
+  return bytes[bytes.length - 1] & 0x80 ? -result : result;
+}
+
+function buildFakeDelegation(
+  id: number,
+  body: { templateId: string; variables: Record<string, string>; expiresAt?: number },
+) {
+  const { templateId, variables, expiresAt } = body;
+  const isBoarding = variables.boarding_exit_delay !== undefined;
+  const template = isBoarding ? ('boarding' as const) : ('renewal' as const);
+  const serialized = ExecutorContractHandler.serializeParams({
+    template,
+    owner: hex.decode(variables.owner),
+    exitDelay: decodeScriptNum(variables.exit_delay),
+    renewalWindow: decodeScriptNum(variables.renewal_window),
+    maxFee: decodeScriptNum(variables.max_fee),
+    ...(isBoarding ? { boardingExitDelay: decodeScriptNum(variables.boarding_exit_delay) } : {}),
+    batchCosignerPubKey: hex.decode(EXECUTOR_INFO.batchCosignerPubkey),
+    operatorPubKey: hex.decode(EXECUTOR_INFO.operatorPubkey),
+  });
+  const watchScript = ExecutorContractHandler.createScript(serialized);
+  const bitcoin = getNetwork('bitcoin');
+  const operatorXOnly = hex.decode(EXECUTOR_INFO.operatorPubkey).subarray(1);
+  const address = isBoarding
+    ? watchScript.onchainAddress(bitcoin)
+    : watchScript.address(bitcoin.hrp, operatorXOnly).encode();
+
+  return {
+    id,
+    status: 'active' as const,
+    templateId,
+    variables,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    inputs: [
+      {
+        name: isBoarding ? 'deposit' : 'funds',
+        onchain: isBoarding,
+        script: hex.encode(watchScript.pkScript),
+        address,
+      },
+    ],
+  };
+}
 
 const isExternal = (url: URL): boolean => url.hostname !== 'localhost';
 
@@ -43,13 +97,32 @@ const isExternal = (url: URL): boolean => url.hostname !== 'localhost';
 export async function serveFakeServers(page: Page): Promise<string[]> {
   const unansweredRequests: string[] = [];
   const nowS = Math.floor(Date.now() / 1000);
+  let nextDelegationId = 1;
+  const delegationsByAddress = new Map<string, ReturnType<typeof buildFakeDelegation>>();
 
   await page.route(isExternal, async (route) => {
     unansweredRequests.push(`${route.request().method()} ${route.request().url()}`);
     await route.abort();
   });
   await page.route('**/v1/info', (route) => route.fulfill({ json: ARK_SERVER_INFO }));
-  await page.route('**/v1/delegator/info', (route) => route.fulfill({ json: DELEGATOR_INFO }));
+  // Registered after **/v1/info so Playwright's LIFO matching gives the executor host its own /v1/info.
+  await page.route('https://executor.arkade.sh/v1/info', (route) => route.fulfill({ json: EXECUTOR_INFO }));
+  await page.route('https://executor.arkade.sh/v1/delegation**', (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON() as {
+        templateId: string;
+        variables: Record<string, string>;
+        expiresAt?: number;
+      };
+      const delegation = buildFakeDelegation(nextDelegationId++, body);
+      delegationsByAddress.set(delegation.inputs[0].address, delegation);
+      return route.fulfill({ json: { delegation } });
+    }
+    const address = new URL(route.request().url()).searchParams.get('address') ?? '';
+    const delegation = delegationsByAddress.get(address);
+    if (!delegation) return route.fulfill({ status: 404, json: { message: 'delegation not found' } });
+    return route.fulfill({ json: { delegation, coins: [] } });
+  });
   await page.route('**/v1/indexer/vtxos?**', (route) =>
     route.fulfill({ json: { vtxos: [], page: { current: 0, next: 0, total: 0 } } }),
   );

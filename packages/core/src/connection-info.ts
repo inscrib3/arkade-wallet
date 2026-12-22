@@ -1,6 +1,11 @@
-import { RestArkProvider, RestDelegateProvider } from '@arkade-os/sdk';
-import type { ArkadeInfo, DelegateInfo } from '@arkade-os/sdk';
-import { describeNetwork, getDelegateUrl, type NetworkSettings } from './network-settings.js';
+import { RestArkProvider, RestExecutorProvider } from '@arkade-os/sdk';
+import type { ArkadeInfo, ExecutorInfo } from '@arkade-os/sdk';
+import {
+  EXECUTOR_DELEGATION_OPTIONS,
+  describeNetwork,
+  getExecutorUrl,
+  type NetworkSettings,
+} from './network-settings.js';
 
 // Every remote party the wallet talks to, for Settings > Connection. Strings
 // only: ArkadeInfo's bigints can't cross extension messaging.
@@ -15,21 +20,20 @@ export interface ConnectionInfo {
   signerPubkey: string | null;
   unilateralExitDelay: string | null;
   boardingExitDelay: string | null;
-  // null: this network has no delegator. A configured but unreachable one is
-  // url set + delegateReachable false.
-  delegateUrl: string | null;
-  delegateReachable: boolean;
-  delegatePubkey: string | null;
-  delegateFeeSats: string | null;
-  // Where the delegator's fee is paid.
-  delegateAddress: string | null;
+  // null: this network has no executor. A configured but unreachable one is
+  // url set + executorReachable false.
+  executorUrl: string | null;
+  executorReachable: boolean;
+  executorVersion: string | null;
+  executorPubkey: string | null;
+  executorMaxFeeSats: string | null;
 }
 
 export function buildConnectionInfo(
   settings: NetworkSettings,
   arkInfo: ArkadeInfo | null,
-  delegateUrl: string | null,
-  delegateInfo: DelegateInfo | null,
+  executorUrl: string | null,
+  executorInfo: ExecutorInfo | null,
 ): ConnectionInfo {
   const described = describeNetwork(settings);
   return {
@@ -42,11 +46,11 @@ export function buildConnectionInfo(
     signerPubkey: arkInfo?.signerPubkey ?? null,
     unilateralExitDelay: arkInfo ? String(arkInfo.unilateralExitDelay) : null,
     boardingExitDelay: arkInfo ? String(arkInfo.boardingExitDelay) : null,
-    delegateUrl,
-    delegateReachable: delegateInfo !== null,
-    delegatePubkey: delegateInfo?.pubkey ?? null,
-    delegateFeeSats: delegateInfo ? String(delegateInfo.fee) : null,
-    delegateAddress: delegateInfo?.delegateAddress ?? null,
+    executorUrl,
+    executorReachable: executorInfo !== null,
+    executorVersion: executorInfo?.version ?? null,
+    executorPubkey: executorInfo?.batchCosignerPubkey ?? null,
+    executorMaxFeeSats: executorInfo ? String(EXECUTOR_DELEGATION_OPTIONS.maxFee) : null,
   };
 }
 
@@ -72,12 +76,12 @@ export async function fetchConnectionInfo(
   settings: NetworkSettings,
   timeoutMs = 10_000,
 ): Promise<ConnectionInfo> {
-  const delegateUrl = getDelegateUrl(settings.arkServerUrl);
-  const [arkInfo, delegateInfo] = await Promise.all([
+  const executorUrl = getExecutorUrl(settings.arkServerUrl);
+  const [arkInfo, executorInfo] = await Promise.all([
     settleOrNull(() => new RestArkProvider(settings.arkServerUrl).getInfo(), timeoutMs),
-    delegateUrl
-      ? settleOrNull(() => new RestDelegateProvider(delegateUrl).getDelegateInfo(), timeoutMs)
+    executorUrl
+      ? settleOrNull(() => new RestExecutorProvider(executorUrl).getInfo(), timeoutMs)
       : Promise.resolve(null),
   ]);
-  return buildConnectionInfo(settings, arkInfo, delegateUrl, delegateInfo);
+  return buildConnectionInfo(settings, arkInfo, executorUrl, executorInfo);
 }

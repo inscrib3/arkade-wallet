@@ -13,6 +13,8 @@ import {
   OnchainWallet,
   getNetwork,
   isRetryableProviderError,
+  timelockToSequence,
+  watchExecutorContracts,
   type IWallet,
   type BatchRegistrationRepository,
   type ArkProvider,
@@ -38,8 +40,13 @@ import {
 } from './session.js';
 import { createStorageConfig } from './storage.js';
 import { releaseStaleIntents, renewalCommitmentTxids, reservedAsset, unfinishedIntents } from './intent-recovery.js';
-import { loadNetworkSettings, describeNetwork, getDelegateUrl } from './network-settings.js';
-import { createCachingDelegateProvider } from './delegate-provider.js';
+import {
+  EXECUTOR_DELEGATION_OPTIONS,
+  loadNetworkSettings,
+  describeNetwork,
+  getExecutorUrl,
+} from './network-settings.js';
+import { createCachingExecutorProvider, readCachedExecutorInfo } from './executor-provider.js';
 import { LightningService, type LightningPaymentQuote } from './lightning-service.js';
 import { IncomingFundsFilter, type IncomingFundsSummary } from './incoming-funds.js';
 import { ExitService, type SerializableExitProgress } from './exit-service.js';
@@ -874,19 +881,22 @@ export class WalletManager {
     const onchainProvider = new CoalescingEsploraProvider(esploraUrl);
     const scope = accountScopeKey(seedId, accountIndex);
 
-    // The delegate adds a third tapleaf (user + delegate + server), which changes
-    // the offchain address. The SDK keeps watching the 2-leaf address too. Only
-    // presets have a delegate; custom servers stay on 2 leaves.
-    const delegateUrl = getDelegateUrl(arkServerUrl);
+    // Built-in presets register boarding and renewal watches with Arkade's
+    // Executor, which sets the displayed receive addresses to the renewal and
+    // boarding contracts (matching arkade.money / mutinynet.arkade.money) while
+    // the SDK keeps watching the wallet's own 2-leaf and retired 3-leaf
+    // delegator scripts. Custom servers stay on 2 leaves with no executor.
+    const executorUrl = getExecutorUrl(arkServerUrl);
 
     const storage = createStorageConfig(network, scope);
-    this.wallet = await Wallet.create({
+    const wallet = await Wallet.create({
       identity,
       arkProvider,
       indexerProvider,
       onchainProvider,
-      ...(delegateUrl
-        ? { delegateProvider: createCachingDelegateProvider(delegateUrl, this.store) }
+      walletMode: 'static',
+      ...(executorUrl
+        ? { executorProvider: createCachingExecutorProvider(executorUrl, this.store) }
         : {}),
       storage,
       // The first sync runs in the background, so stored coins can be shown
@@ -894,6 +904,10 @@ export class WalletManager {
       lazyInitialization: true,
       vtxoSyncOverlapMs: WalletManager.VTXO_SYNC_OVERLAP_MS,
     });
+    this.wallet = wallet;
+    if (executorUrl) {
+      await this.registerExecutorWatches(wallet, executorUrl);
+    }
     this.reuseRecentSync(this.wallet);
     this.intentRepository = storage.intentRepository ?? null;
     this.arkProvider = arkProvider;
@@ -910,6 +924,71 @@ export class WalletManager {
 
     const networkInfo = describeNetwork(await loadNetworkSettings(this.store));
     await this.lightning.init(this.wallet, networkInfo, arkProvider, indexerProvider, password, scope, isMainnet);
+  }
+
+  static EXECUTOR_STARTUP_TIMEOUT_MS = 5_000;
+
+  // Idempotent on the Executor, and instant from IndexedDB once registered.
+  // Bounded at startup so an unresponsive Executor never blocks unlocking;
+  // when a fresh or cache-reset wallet unlocks during an Executor outage, any
+  // cached executor keys still register local contract watches so existing
+  // delegated coins remain visible in balance and spendable.
+  private async registerExecutorWatches(wallet: Wallet, executorUrl: string): Promise<void> {
+    const executor = await wallet.getExecutorManager();
+    if (!executor) return;
+
+    const registration = (async () => {
+      let boardingFailed = false;
+      try {
+        await executor.registerBoarding(EXECUTOR_DELEGATION_OPTIONS);
+      } catch {
+        boardingFailed = true;
+      }
+      if (this.wallet !== wallet) return;
+      try {
+        await executor.registerRenewal(EXECUTOR_DELEGATION_OPTIONS);
+      } catch {
+        if (boardingFailed && this.wallet === wallet) {
+          await this.watchCachedExecutorContracts(wallet, executorUrl);
+        }
+      }
+    })();
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        registration,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, WalletManager.EXECUTOR_STARTUP_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private async watchCachedExecutorContracts(wallet: Wallet, executorUrl: string): Promise<void> {
+    const cached = await readCachedExecutorInfo(executorUrl, this.store);
+    if (!cached) return;
+    const operator = await wallet.getOperatorInfo().catch(() => null);
+    if (!operator || cached.network !== operator.network) return;
+    if (cached.operatorPubkey.slice(2).toLowerCase() !== hex.encode(wallet.operatorPubkey).toLowerCase()) {
+      return;
+    }
+    const toSequence = (delay: bigint): number =>
+      Number(timelockToSequence({ value: delay, type: delay < 512n ? 'blocks' : 'seconds' }));
+    await watchExecutorContracts(
+      wallet,
+      {
+        batchCosignerPubkey: cached.batchCosignerPubkey,
+        operatorPubkey: cached.operatorPubkey,
+      },
+      {
+        ...EXECUTOR_DELEGATION_OPTIONS,
+        exitDelay: toSequence(operator.unilateralExitDelay),
+        boardingExitDelay: toSequence(operator.boardingExitDelay),
+      },
+    ).catch(() => undefined);
   }
 
   // The SDK default (0) re-syncs with the indexer on every balance, coins or

@@ -1,6 +1,25 @@
 import { describe, expect, test, afterEach } from 'bun:test';
-import { ArkAddress, SettlementEventType, TxType, type IWallet } from '@arkade-os/sdk';
+import {
+  ArkAddress,
+  DelegateVtxo,
+  ExecutorContractHandler,
+  InMemoryContractRepository,
+  InMemoryWalletRepository,
+  MnemonicIdentity,
+  SettlementEventType,
+  TxType,
+  Wallet,
+  getNetwork,
+  type ArkadeInfo,
+  type ExecutorInfo,
+  type ExecutorProvider,
+  type IWallet,
+} from '@arkade-os/sdk';
+import { hex } from '@scure/base';
 import { WalletManager } from './wallet-manager.js';
+import { deriveAccountIdentity } from './account-derivation.js';
+import { EXECUTOR_DELEGATION_OPTIONS } from './network-settings.js';
+import { withExecutorInfoCache } from './executor-provider.js';
 import { encryptMnemonic, decryptMnemonic, saveEncryptedMnemonic, loadEncryptedMnemonic } from './session.js';
 import { saveNetworkSettings } from './network-settings.js';
 import { saveAccounts, saveActiveAccount } from './accounts.js';
@@ -1219,5 +1238,361 @@ describe('WalletManager incoming-funds watch', () => {
     const afterStop = attempts;
     await new Promise((r) => setTimeout(r, 50));
     expect(attempts).toBe(afterStop);
+  });
+});
+
+describe('WalletManager executor receive addresses & offline resilience (#21)', () => {
+  const SEED_A = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+  const SEED_B = 'legal winner thank year wave sausage worth useful legal winner thank yellow';
+
+  // Captured from live https://mutinynet.arkade.sh/v1/info and https://executor.mutinynet.arkade.sh/v1/info.
+  const MUTINYNET_ARK_INFO = {
+    version: '',
+    signerPubkey: '03301078808e4f7bc0dadfe29e34b1df8eaf0108ef06b1722274075ebc107a127a',
+    forfeitPubkey: '02dfcaec558c7e78cf3e38b898ba8a43cfb5727266bae32c5c5b3aeb32c558aa0b',
+    forfeitAddress: 'tb1qz5zgustrxzztljhfr5pm8s4m0a4v0pzqzct90v',
+    checkpointTapscript: '03080040b27520dfcaec558c7e78cf3e38b898ba8a43cfb5727266bae32c5c5b3aeb32c558aa0bac',
+    network: 'mutinynet',
+    sessionDuration: 60n,
+    unilateralExitDelay: 2048n,
+    boardingExitDelay: 604672n,
+    utxoMinAmount: 330n,
+    utxoMaxAmount: -1n,
+    vtxoMinAmount: 1n,
+    vtxoMaxAmount: -1n,
+    dust: 330n,
+    fees: { intentFee: { offchainInput: '', offchainOutput: '', onchainInput: '', onchainOutput: '' }, txFeeRate: '0' },
+    scheduledSession: undefined,
+    deprecatedSigners: [],
+    serviceStatus: {},
+    digest: '3fb8d82dcace3ea00f19ff1a1b07fa752e0e845e01981855daa25f0c08b5e7ee',
+  } as unknown as ArkadeInfo;
+
+  const MUTINYNET_EXECUTOR_INFO: ExecutorInfo = {
+    version: 'v0.0.9',
+    network: 'mutinynet',
+    batchCosignerPubkey: '03b7b369269133f17056e659f8f62b1a3adeb6217cabff6c216a9042d8de58eefb',
+    operatorPubkey: '03301078808e4f7bc0dadfe29e34b1df8eaf0108ef06b1722274075ebc107a127a',
+    sealingPubkey: '03547d18ac1f93d337a003a8c73659b9c79da8489041608473ff813a2d1b11c66d',
+  };
+
+  // Captured from live https://arkade.computer/v1/info and https://executor.arkade.sh/v1/info.
+  const MAINNET_ARK_INFO = {
+    version: 'v0.9.29',
+    signerPubkey: '038202bebddeb1f7442803897a85eaf3ce9254d07df0172fc3725ab5f0d097779c',
+    forfeitPubkey: '03b43a8363118c084a04d4f6a50ebfa58e81957f8cceceb2aee0ab64c9fd2d9977',
+    forfeitAddress: 'bc1qzzdzp5c443vsetzatf2ra6hku322y7e5aq50rs',
+    checkpointTapscript: '039e0440b27520b43a8363118c084a04d4f6a50ebfa58e81957f8cceceb2aee0ab64c9fd2d9977ac',
+    network: 'bitcoin',
+    sessionDuration: 60n,
+    unilateralExitDelay: 605184n,
+    boardingExitDelay: 7776256n,
+    utxoMinAmount: 330n,
+    utxoMaxAmount: 50000000n,
+    vtxoMinAmount: 330n,
+    vtxoMaxAmount: 50000000n,
+    dust: 330n,
+    fees: { intentFee: { offchainInput: '', offchainOutput: '', onchainInput: '', onchainOutput: '200.0' }, txFeeRate: '0' },
+    scheduledSession: undefined,
+    deprecatedSigners: [],
+    serviceStatus: {},
+    digest: '245807dcd5bb6a2fa39bef15f69de30fbc07bd95a2fab8318921b91f9ca1508b',
+  } as unknown as ArkadeInfo;
+
+  const MAINNET_EXECUTOR_INFO: ExecutorInfo = {
+    version: 'v0.0.9',
+    network: 'bitcoin',
+    batchCosignerPubkey: '020d3db2200cf50254c66424b4ef06f5b62f5606ba45636c54a372bacad4f0a515',
+    operatorPubkey: '038202bebddeb1f7442803897a85eaf3ce9254d07df0172fc3725ab5f0d097779c',
+    sealingPubkey: '03286cd6cbdc3498be0934d6b19ae82f70d0b9bb145b2e89c179dfc788e1217308',
+  };
+
+  function decodeScriptNum(encodedHex: string): number {
+    const bytes = hex.decode(encodedHex);
+    if (bytes.length === 0) return 0;
+    let result = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      const byte = i === bytes.length - 1 ? bytes[i] & 0x7f : bytes[i];
+      result += byte * 2 ** (8 * i);
+    }
+    return bytes[bytes.length - 1] & 0x80 ? -result : result;
+  }
+
+  function stubExecutorProvider(executorInfo: ExecutorInfo, opts: { fail?: boolean } = {}) {
+    const state = { fail: opts.fail ?? false, registrations: 0 };
+    const provider: ExecutorProvider = {
+      async getInfo() {
+        if (state.fail) throw new Error('ECONNREFUSED');
+        return executorInfo;
+      },
+      async listTemplates() {
+        if (state.fail) throw new Error('ECONNREFUSED');
+        return [];
+      },
+      async registerDelegation(templateId, variables) {
+        if (state.fail) throw new Error('ECONNREFUSED');
+        state.registrations++;
+        const isBoarding = variables.boarding_exit_delay !== undefined;
+        const template = isBoarding ? ('boarding' as const) : ('renewal' as const);
+        const serialized = ExecutorContractHandler.serializeParams({
+          template,
+          owner: hex.decode(variables.owner),
+          exitDelay: decodeScriptNum(variables.exit_delay),
+          renewalWindow: decodeScriptNum(variables.renewal_window),
+          maxFee: decodeScriptNum(variables.max_fee),
+          ...(isBoarding ? { boardingExitDelay: decodeScriptNum(variables.boarding_exit_delay) } : {}),
+          batchCosignerPubKey: hex.decode(executorInfo.batchCosignerPubkey),
+          operatorPubKey: hex.decode(executorInfo.operatorPubkey),
+        });
+        const script = ExecutorContractHandler.createScript(serialized);
+        const net = getNetwork(executorInfo.network as 'bitcoin' | 'mutinynet');
+        const serverXOnly = hex.decode(executorInfo.operatorPubkey).subarray(1);
+        const address = isBoarding
+          ? script.onchainAddress(net)
+          : script.address(net.hrp, serverXOnly).encode();
+        return {
+          id: state.registrations,
+          status: 'active',
+          templateId,
+          variables,
+          inputs: [{ name: isBoarding ? 'deposit' : 'funds', onchain: isBoarding, script: hex.encode(script.pkScript), address }],
+        };
+      },
+      async getDelegation() {
+        if (state.fail) throw new Error('ECONNREFUSED');
+        return { delegation: { id: 1, status: 'active', templateId: 't', variables: {}, inputs: [] }, coins: [] };
+      },
+    };
+    return { provider, state };
+  }
+
+  function stubChainProviders(arkInfo: ArkadeInfo) {
+    return {
+      arkProvider: { getInfo: async () => arkInfo } as never,
+      indexerProvider: {
+        getVtxos: async () => ({ vtxos: [], page: { current: 0, next: 0, total: 0 } }),
+        getVirtualTxs: async () => ({ txs: [], page: { current: 0, next: 0, total: 0 } }),
+        subscribeForScripts: async () => 'sub-1',
+        unsubscribeForScripts: async () => undefined,
+        getSubscription: async function* () {},
+      } as never,
+      onchainProvider: {
+        getCoins: async () => [],
+        getTransactions: async () => [],
+        getChainTip: async () => ({ height: 900_000, time: 1_790_000_000, hash: '0'.repeat(64) }),
+      } as never,
+    };
+  }
+
+  async function buildUpstreamReferenceAddresses(
+    mnemonic: string,
+    arkInfo: ArkadeInfo,
+    executorInfo: ExecutorInfo,
+  ): Promise<{ ark: string; boarding: string; own2LeafArk: string; ownBoarding: string }> {
+    const isMainnet = arkInfo.network === 'bitcoin';
+    const identity = MnemonicIdentity.fromMnemonic(mnemonic, { isMainnet });
+    const { provider } = stubExecutorProvider(executorInfo);
+    const wallet = await Wallet.create({
+      identity,
+      ...stubChainProviders(arkInfo),
+      walletMode: 'static',
+      executorProvider: provider,
+      storage: {
+        walletRepository: new InMemoryWalletRepository(),
+        contractRepository: new InMemoryContractRepository(),
+      },
+      settlementConfig: false,
+      lazyInitialization: true,
+    });
+    try {
+      const own2LeafArk = await wallet.getAddress();
+      const ownBoarding = await wallet.getBoardingAddress();
+      const executor = (await wallet.getExecutorManager())!;
+      await executor.registerBoarding(EXECUTOR_DELEGATION_OPTIONS);
+      await executor.registerRenewal(EXECUTOR_DELEGATION_OPTIONS);
+      return {
+        ark: await wallet.getAddress(),
+        boarding: await wallet.getBoardingAddress(),
+        own2LeafArk,
+        ownBoarding,
+      };
+    } finally {
+      await wallet.dispose();
+    }
+  }
+
+  type ExecutorInternals = {
+    wallet: Wallet | null;
+    registerExecutorWatches(wallet: Wallet, executorUrl: string): Promise<void>;
+  };
+
+  test('matches upstream arkade-os/wallet receive and boarding addresses on Mutinynet and Mainnet for two seeds while still watching retired 3-leaf delegator scripts', async () => {
+    const cases = [
+      {
+        label: 'mutinynet',
+        arkInfo: MUTINYNET_ARK_INFO,
+        executorInfo: MUTINYNET_EXECUTOR_INFO,
+        executorUrl: 'https://executor.mutinynet.arkade.sh',
+        retiredDelegatePubkey: '032903b15efe236d9609da10e536fb32cdf1d144778797bbf32a9b94e86601be6a',
+      },
+      {
+        label: 'bitcoin',
+        arkInfo: MAINNET_ARK_INFO,
+        executorInfo: MAINNET_EXECUTOR_INFO,
+        executorUrl: 'https://executor.arkade.sh',
+        retiredDelegatePubkey: '026d7d45360014bce9a8ad30a10c28dd1571a22a2e90c9682268404d37b5b114a6',
+      },
+    ] as const;
+
+    for (const c of cases) {
+      const isMainnet = c.arkInfo.network === 'bitcoin';
+      for (const mnemonic of [SEED_A, SEED_B]) {
+        const upstream = await buildUpstreamReferenceAddresses(mnemonic, c.arkInfo, c.executorInfo);
+        const store = inMemoryStore();
+        const manager = new WalletManager(store);
+        const internals = manager as unknown as ExecutorInternals;
+        const { provider } = stubExecutorProvider(c.executorInfo);
+
+        const wallet = await Wallet.create({
+          identity: deriveAccountIdentity(mnemonic, isMainnet, 0),
+          ...stubChainProviders(c.arkInfo),
+          walletMode: 'static',
+          executorProvider: withExecutorInfoCache(provider, c.executorUrl, store),
+          storage: {
+            walletRepository: new InMemoryWalletRepository(),
+            contractRepository: new InMemoryContractRepository(),
+          },
+          settlementConfig: false,
+          lazyInitialization: true,
+        });
+        try {
+          internals.wallet = wallet;
+          await internals.registerExecutorWatches(wallet, c.executorUrl);
+
+          const arkAddr = await wallet.getAddress();
+          const boardingAddr = await wallet.getBoardingAddress();
+
+          // Exact byte-for-byte parity with arkade-os/wallet (mutinynet.arkade.money / arkade.money).
+          expect(arkAddr).toBe(upstream.ark);
+          expect(boardingAddr).toBe(upstream.boarding);
+
+          // The delegated renewal and boarding addresses differ from the 2-leaf own addresses...
+          expect(arkAddr).not.toBe(upstream.own2LeafArk);
+          expect(boardingAddr).not.toBe(upstream.ownBoarding);
+
+          // ...and differ from the retired 3-leaf delegator address, while both the 2-leaf default
+          // script and the retired 3-leaf delegator script remain watched for existing balances.
+          const retiredDelegate = new DelegateVtxo.Script({
+            pubKey: await wallet.identity.xOnlyPublicKey(),
+            serverPubKey: hex.decode(c.arkInfo.signerPubkey).subarray(1),
+            delegatePubKey: hex.decode(c.retiredDelegatePubkey).subarray(1),
+            csvTimelock: { type: 'seconds', value: c.arkInfo.unilateralExitDelay },
+          });
+          const retiredAddr = retiredDelegate
+            .address(getNetwork(c.label).hrp, hex.decode(c.arkInfo.signerPubkey).subarray(1))
+            .encode();
+          expect(arkAddr).not.toBe(retiredAddr);
+
+          const watchedScripts = await wallet.getWalletScripts();
+          expect(watchedScripts).toContain(hex.encode(ArkAddress.decode(arkAddr).pkScript));
+          expect(watchedScripts).toContain(hex.encode(ArkAddress.decode(upstream.own2LeafArk).pkScript));
+          expect(watchedScripts).toContain(hex.encode(retiredDelegate.pkScript));
+        } finally {
+          await wallet.dispose();
+        }
+      }
+    }
+  });
+
+  test('when the Executor is unreachable after a cache reset, cached executor keys still watch delegated scripts without advertising an unregistered receive address', async () => {
+    const store = inMemoryStore();
+    const executorUrl = 'https://executor.mutinynet.arkade.sh';
+    await store.set('arkade:executor:info', { url: executorUrl, info: MUTINYNET_EXECUTOR_INFO });
+
+    const upstream = await buildUpstreamReferenceAddresses(SEED_A, MUTINYNET_ARK_INFO, MUTINYNET_EXECUTOR_INFO);
+    const manager = new WalletManager(store);
+    const internals = manager as unknown as ExecutorInternals;
+    const { provider } = stubExecutorProvider(MUTINYNET_EXECUTOR_INFO, { fail: true });
+
+    const wallet = await Wallet.create({
+      identity: deriveAccountIdentity(SEED_A, false, 0),
+      ...stubChainProviders(MUTINYNET_ARK_INFO),
+      walletMode: 'static',
+      executorProvider: provider,
+      storage: {
+        walletRepository: new InMemoryWalletRepository(),
+        contractRepository: new InMemoryContractRepository(),
+      },
+      settlementConfig: false,
+      lazyInitialization: true,
+    });
+    try {
+      internals.wallet = wallet;
+      // Never throws: an Executor outage must not block unlocking.
+      await internals.registerExecutorWatches(wallet, executorUrl);
+
+      // Existing coins at the Executor renewal script stay watched for balance/spending...
+      const watchedScripts = await wallet.getWalletScripts();
+      expect(watchedScripts).toContain(hex.encode(ArkAddress.decode(upstream.ark).pkScript));
+
+      // ...while Receive falls back to the wallet's own address until live registration confirms.
+      expect(await wallet.getAddress()).toBe(upstream.own2LeafArk);
+      expect(await wallet.getBoardingAddress()).toBe(upstream.ownBoarding);
+    } finally {
+      await wallet.dispose();
+    }
+  });
+
+  test('once registered, a subsequent unlock with the Executor offline keeps returning the persisted renewal and boarding addresses', async () => {
+    const store = inMemoryStore();
+    const executorUrl = 'https://executor.mutinynet.arkade.sh';
+    const walletRepository = new InMemoryWalletRepository();
+    const contractRepository = new InMemoryContractRepository();
+    const stub = stubExecutorProvider(MUTINYNET_EXECUTOR_INFO);
+
+    // Unlock #1: Executor is online -> watches are registered and persisted in contractRepository.
+    const wallet1 = await Wallet.create({
+      identity: deriveAccountIdentity(SEED_A, false, 0),
+      ...stubChainProviders(MUTINYNET_ARK_INFO),
+      walletMode: 'static',
+      executorProvider: withExecutorInfoCache(stub.provider, executorUrl, store),
+      storage: { walletRepository, contractRepository },
+      settlementConfig: false,
+      lazyInitialization: true,
+    });
+    let registeredArk = '';
+    let registeredBoarding = '';
+    try {
+      const manager1 = new WalletManager(store) as unknown as ExecutorInternals;
+      manager1.wallet = wallet1;
+      await manager1.registerExecutorWatches(wallet1, executorUrl);
+      registeredArk = await wallet1.getAddress();
+      registeredBoarding = await wallet1.getBoardingAddress();
+    } finally {
+      await wallet1.dispose();
+    }
+
+    // Unlock #2: Executor is completely down -> storedWatch resolves from contractRepository with 0 HTTP calls.
+    stub.state.fail = true;
+    const registrationsBefore = stub.state.registrations;
+    const wallet2 = await Wallet.create({
+      identity: deriveAccountIdentity(SEED_A, false, 0),
+      ...stubChainProviders(MUTINYNET_ARK_INFO),
+      walletMode: 'static',
+      executorProvider: withExecutorInfoCache(stub.provider, executorUrl, store),
+      storage: { walletRepository, contractRepository },
+      settlementConfig: false,
+      lazyInitialization: true,
+    });
+    try {
+      const manager2 = new WalletManager(store) as unknown as ExecutorInternals;
+      manager2.wallet = wallet2;
+      await manager2.registerExecutorWatches(wallet2, executorUrl);
+      expect(await wallet2.getAddress()).toBe(registeredArk);
+      expect(await wallet2.getBoardingAddress()).toBe(registeredBoarding);
+      expect(stub.state.registrations).toBe(registrationsBefore);
+    } finally {
+      await wallet2.dispose();
+    }
   });
 });
