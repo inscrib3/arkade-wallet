@@ -164,7 +164,8 @@ export class LightningService {
       await client.ready;
       this.swapRepository = repository;
       this.swapClient = client;
-    } catch {
+    } catch (error) {
+      console.warn('[lightning] Arkade swap client failed to start', error);
       this.swapClient = null;
     }
   }
@@ -263,8 +264,8 @@ export class LightningService {
     if (this.swapClient) {
       try {
         return await this.createInvoiceViaArkadeRfq(this.swapClient, amountSats);
-      } catch {
-        // fall through to Satora below
+      } catch (error) {
+        console.warn('[lightning] Arkade receive failed, falling back to Satora', error);
       }
     }
 
