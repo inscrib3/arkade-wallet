@@ -1,5 +1,6 @@
 import { describe, expect, setSystemTime, test } from 'bun:test';
 import type { RfqSwapManager, LightningReceiveSwap, RfqSwap } from '@arkade-os/swap/protocol';
+import type { Outcome, Swap, SwapClient } from '@arkade-os/swap';
 import type { Client as SatoraClient } from '@satora/swap';
 import { LightningService } from './lightning-service.js';
 import { inMemoryStore } from './test-helpers.js';
@@ -7,7 +8,30 @@ import { inMemoryStore } from './test-helpers.js';
 // init() talks to real providers, so tests inject duck-typed fakes into the
 // private fields and cover this class's own guard, fallback and status logic.
 function withFakeManager(service: LightningService, fake: Partial<RfqSwapManager>): void {
-  (service as unknown as { manager: RfqSwapManager }).manager = fake as RfqSwapManager;
+  (service as unknown as { legacyManager: RfqSwapManager }).legacyManager = fake as RfqSwapManager;
+}
+
+function withFakeClient(service: LightningService, fake: Partial<SwapClient>): void {
+  (service as unknown as { swapClient: SwapClient }).swapClient = fake as SwapClient;
+}
+
+function withClientSwap(service: LightningService, swap: Swap): void {
+  (service as unknown as { latestSwapById: Map<string, Swap> }).latestSwapById.set(swap.id, swap);
+}
+
+function clientSwap(outcome: Outcome, extra: Partial<Swap> = {}): Swap {
+  return { id: 'rfq:abc', outcome, ...extra } as Swap;
+}
+
+// A client whose onUpdate replays `outcomes` for the accepted swap, as the real one replays state.
+function fakeSendClient(outcomes: Outcome[], fundingTxid = 'funding-txid'): Partial<SwapClient> {
+  return {
+    accept: async () => clientSwap('funding', { fundingTxid }),
+    onUpdate: (fn) => {
+      for (const outcome of outcomes) fn({ swap: clientSwap(outcome, { fundingTxid }), outcome, detail: outcome as never });
+      return () => undefined;
+    },
+  };
 }
 
 function withFakeSatora(service: LightningService, fake: Partial<SatoraClient>): void {
@@ -83,10 +107,17 @@ describe('LightningService unavailable-state guards', () => {
 });
 
 describe('LightningService.isAvailable', () => {
-  test('is true once the Arkade RFQ manager is set', () => {
+  test('is true once the swap client is set', () => {
+    const service = new LightningService(inMemoryStore());
+    withFakeClient(service, {});
+    expect(service.isAvailable()).toBe(true);
+  });
+
+  // It only finishes swaps made before the swap client.
+  test('is false with only the legacy manager set', () => {
     const service = new LightningService(inMemoryStore());
     withFakeManager(service, {});
-    expect(service.isAvailable()).toBe(true);
+    expect(service.isAvailable()).toBe(false);
   });
 
   test('is true once Satora alone is set, with no Arkade RFQ manager', () => {
@@ -180,6 +211,25 @@ describe('LightningService.getInvoiceStatus', () => {
     expect(await service.getKnownTxids()).toEqual(new Set());
   });
 
+  test('maps a claimed client receive to completed and tags its claim txid from the stored record', async () => {
+    const service = new LightningService(inMemoryStore());
+    withNetwork(service, 'bitcoin');
+    withFakeClient(service, {});
+    (service as unknown as Record<string, unknown>).swapRepository = {
+      getSwapRecord: async (id: string) => (id === 'abc' ? { family: 'rfq', profile: { claimTxid: 'tx-claim' } } : undefined),
+    };
+    withClientSwap(service, clientSwap('claimed'));
+    expect(await service.getInvoiceStatus('rfq:abc')).toEqual({ status: 'claimed', completed: true, failed: false });
+    expect(await service.getKnownTxids()).toEqual(new Set(['tx-claim']));
+  });
+
+  test('maps a lapsed client receive to failed', async () => {
+    const service = new LightningService(inMemoryStore());
+    withFakeClient(service, {});
+    withClientSwap(service, clientSwap('lapsed'));
+    expect(await service.getInvoiceStatus('rfq:abc')).toEqual({ status: 'lapsed', completed: false, failed: true });
+  });
+
   test('routes to Satora when the id was created there, ignoring any Arkade RFQ cache entry under the same id', async () => {
     const service = new LightningService(inMemoryStore());
     withProvider(service, 'satora-swap-1', 'satora');
@@ -214,6 +264,15 @@ describe('LightningService.getInvoiceStatus', () => {
 });
 
 describe('LightningService.dispose', () => {
+  test('disposes the swap client and clears availability', async () => {
+    const service = new LightningService(inMemoryStore());
+    let disposed = false;
+    withFakeClient(service, { [Symbol.asyncDispose]: async () => void (disposed = true) });
+    await service.dispose();
+    expect(disposed).toBe(true);
+    expect(service.isAvailable()).toBe(false);
+  });
+
   test('clears availability even when manager.stop() rejects', async () => {
     const service = new LightningService(inMemoryStore());
     withFakeManager(service, {
@@ -276,12 +335,11 @@ describe('LightningService prepare/confirm payment', () => {
   function serviceWithRfqQuote(fundAmount: number) {
     const service = new LightningService(inMemoryStore());
     const internals = service as unknown as Record<string, unknown>;
-    withFakeManager(service, { stop: async () => undefined });
+    withFakeClient(service, { [Symbol.asyncDispose]: async () => undefined });
     internals.wallet = {};
-    internals.arkServerUrl = 'https://ark.example';
-    internals.requestArkadeRfqSend = async () => ({ rfqId: 'q1', fundAmount });
+    internals.requestArkadeRfqSend = async () => ({ quote: { id: 'q1' }, fundAmount });
     const funded: unknown[] = [];
-    internals.fundAndAwaitArkadeRfqSend = async (_m: unknown, _w: unknown, _i: unknown, request: unknown) => {
+    internals.fundAndAwaitArkadeRfqSend = async (_c: unknown, _i: unknown, request: unknown) => {
       funded.push(request);
       return { amount: fundAmount, preimage: 'p', txid: 't' };
     };
@@ -320,13 +378,34 @@ describe('LightningService prepare/confirm payment', () => {
     return { send: async () => 'funding-txid' };
   }
 
+  const sendRequest = { quote: { id: 'q1' }, fundAmount: 1000, paymentHash: 'aa', lockupPkScript: null };
+
+  function fundArkade(service: LightningService) {
+    return (service as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>).fundAndAwaitArkadeRfqSend.bind(service);
+  }
+
   test('an Arkade RFQ send that ends refunded throws instead of reporting a payment', async () => {
     const service = new LightningService(inMemoryStore());
-    const fund = (service as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>).fundAndAwaitArkadeRfqSend.bind(service);
-    const manager = { addSwap: async () => undefined, waitForSwapCompletion: async () => ({ state: 'refunded', txid: 'refund-txid' }) };
-    const request = { rfqId: 'r1', address: 'ark1lockup', fundAmount: 1000, secrets: {}, paymentHash: 'aa', swapPkScript: new Uint8Array(), script: '', quote: { refund_locktime: 0 } };
     withScope(service, '');
-    await expect(fund(manager, fakeWallet(), {}, request)).rejects.toThrow(/LIGHTNING_PAYMENT_FAILED.*refunded/);
+    await expect(fundArkade(service)(fakeSendClient(['funded', 'refunded']), {}, sendRequest)).rejects.toThrow(/LIGHTNING_PAYMENT_FAILED.*refunded/);
+  });
+
+  test('an Arkade RFQ send that is paid returns its funding txid', async () => {
+    const service = new LightningService(inMemoryStore());
+    withScope(service, '');
+    expect(await fundArkade(service)(fakeSendClient(['funded', 'paid']), {}, sendRequest)).toEqual({ amount: 1000, preimage: '', txid: 'funding-txid' });
+  });
+
+  test('an Arkade RFQ send still unpaid at the deadline throws as pending, not paid', async () => {
+    const service = new LightningService(inMemoryStore());
+    withScope(service, '');
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((fn: () => void) => realSetTimeout(fn, 0)) as typeof setTimeout;
+    try {
+      await expect(fundArkade(service)(fakeSendClient(['funded']), {}, sendRequest)).rejects.toThrow(/LIGHTNING_PAYMENT_PENDING.*funded/);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
   });
 
   test('a Satora send that ends in a failed status throws', async () => {
@@ -375,10 +454,7 @@ describe('LightningService prepare/confirm payment', () => {
   test('an Arkade RFQ send tags its own funding tx as Lightning', async () => {
     const service = new LightningService(inMemoryStore());
     withScope(service, '');
-    const fund = (service as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>).fundAndAwaitArkadeRfqSend.bind(service);
-    const manager = { addSwap: async () => undefined, waitForSwapCompletion: async () => ({ state: 'failed' }) };
-    const request = { rfqId: 'r1', address: 'ark1lockup', fundAmount: 1000, secrets: {}, paymentHash: 'aa', swapPkScript: new Uint8Array(), script: '', quote: { refund_locktime: 0 } };
-    await expect(fund(manager, fakeWallet(), {}, request)).rejects.toThrow(/LIGHTNING_PAYMENT_FAILED/);
+    await expect(fundArkade(service)(fakeSendClient(['failed']), {}, sendRequest)).rejects.toThrow(/LIGHTNING_PAYMENT_FAILED/);
     expect(await service.getKnownTxids()).toEqual(new Set(['funding-txid']));
   });
 
@@ -396,10 +472,11 @@ describe('LightningService network gating', () => {
     let started = 0;
     const internals = service as unknown as Record<string, unknown>;
     internals.initSatora = async () => void started++;
-    internals.initArkadeRfq = async () => void started++;
+    internals.initSwapClient = async () => void started++;
+    internals.initLegacyArkadeRfq = async () => void started++;
     const networkInfo = { network: 'x', displayName: 'X', isTestnet: !isMainnet, arkServerUrl: 'u', esploraUrl: 'e' };
     await service.init({} as never, networkInfo, {} as never, {} as never, 'pw', '', isMainnet);
-    return started === 2;
+    return started === 3;
   }
 
   // Both providers are mainnet-only; Satora's API rejects testnet addresses.
