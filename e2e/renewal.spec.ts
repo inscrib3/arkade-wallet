@@ -94,11 +94,13 @@ test.describe('VTXO renewal', () => {
     // grace period the wallet offers the manual button.
     await page.clock.fastForward('05:01');
     // A recheck during a renewal attempt doesn't see the coin; a later one does.
+    // The banner also hides during each retried attempt, so the button and its
+    // text are checked in the same pass.
     await expect(async () => {
       await page.clock.fastForward('00:21');
       await expect(page.getByRole('button', { name: 'Renew now' })).toBeVisible({ timeout: 1_000 });
+      await expect(page.getByText("Automatic renewal hasn't finished yet. You can start it yourself.")).toBeVisible({ timeout: 1_000 });
     }).toPass({ timeout: 20_000 });
-    await expect(page.getByText("Automatic renewal hasn't finished yet. You can start it yourself.")).toBeVisible();
   });
 
   test('a renewal reads as a renewal fee in activity, not as a send', async ({ page }) => {
